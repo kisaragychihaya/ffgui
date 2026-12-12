@@ -11,6 +11,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { deferred, loadFunctions, translator } = require('./ui-test-utils.cjs');
 
 const repo = path.resolve(__dirname, '..');
 // 合并后的统一光盘页：HTML 与样式由视频侧/CD 侧共用，本文件只挑 CD 侧的脚本与控件断言
@@ -345,4 +346,168 @@ test('页面：CD 侧关键控件齐备、面板初始隐藏且引入 cd.css', (
   assert.match(discHtml, /css\/cd\.css/, '须引用 cd.css');
   assert.ok(!/style="/.test(cdCss), 'cd.css 不得含内联样式');
   assert.ok(!/@import/.test(cdCss), 'cd.css 不得引入远程资源');
+});
+
+// ---------- 异步竞态：换盘/新请求后迟到的 MusicBrainz 结果 ----------
+function raceEl(over = {}) {
+  return {
+    classList: { add() {}, remove() {}, toggle() {} },
+    style: { setProperty() {} },
+    textContent: '',
+    value: '',
+    disabled: false,
+    ...over,
+  };
+}
+
+function makeCdRaceCtx() {
+  const calls = { release: [], lookup: 0, toc: null, status: [], logs: [], renders: 0 };
+  const releaseQueue = deferred();
+  const lookupQueue = deferred();
+  const els = {
+    album: raceEl(),
+    albumArtist: raceEl(),
+    artist: raceEl(),
+    date: raceEl(),
+    genre: raceEl(),
+    lookup: raceEl(),
+    trackList: raceEl(),
+    cdMeta: raceEl(),
+    mbResult: raceEl(),
+    tracksPanel: raceEl(),
+    metaPanel: raceEl(),
+    outputPanel: raceEl(),
+    actionPanel: raceEl(),
+    progressBar: raceEl(),
+    status: raceEl(),
+    startHint: raceEl(),
+  };
+  const state = {
+    disc: null,
+    device: null,
+    tracks: [],
+    releases: [],
+    probing: false,
+    running: false,
+    jobId: null,
+    loadTicket: 0,
+    lookupTicket: 0,
+    lookingUp: false,
+  };
+  const ctx = {
+    state,
+    els,
+    t: translator(),
+    setStatus: (text) => calls.status.push(text),
+    log: (text) => calls.logs.push(text),
+    errText: (err) => String((err && err.message) || err),
+    normalizeReleases: (list) => (Array.isArray(list) ? list : []),
+    applyReleaseTracks: (tracks, mbTracks) => tracks.map((track) => {
+      const hit = (mbTracks || []).find((entry) => entry.position === track.number);
+      return hit ? { ...track, title: hit.title, mbArtist: hit.artist } : track;
+    }),
+    renderReleases: () => { calls.renders += 1; },
+    updateButtons: () => {
+      els.lookup.disabled = state.running || state.probing || state.lookingUp || !state.disc;
+    },
+    window: {
+      ffgui: {
+        cdReleaseTracks: (id) => {
+          calls.release.push(id);
+          return releaseQueue.promise;
+        },
+        cdLookup: (toc) => {
+          calls.lookup += 1;
+          calls.toc = toc;
+          return lookupQueue.promise;
+        },
+      },
+    },
+  };
+  loadFunctions(cdSrc, [
+    'invalidateLookup', 'lookupCurrent', 'resetDisc', 'lookupAlbum', 'useRelease',
+  ], ctx);
+  return { ctx, calls, els, releaseQueue, lookupQueue };
+}
+
+function discSnapshot(id) {
+  return { toc: `toc-${id}`, discId: `disc-${id}`, durationSecs: 100 };
+}
+
+test('异步竞态：换盘后迟到的 release 结果不得写表单与曲目', async () => {
+  const { ctx, calls, els, releaseQueue } = makeCdRaceCtx();
+  ctx.state.disc = discSnapshot('a');
+  ctx.state.device = 'E:';
+  ctx.state.tracks = [{
+    number: 1, start: 0, end: 10, duration: 10, title: '旧曲名', mbArtist: '', selected: true, row: null,
+  }];
+
+  const pending = ctx.useRelease({ id: 'release-old', title: 'Old' });
+  assert.equal(calls.release[0], 'release-old');
+  assert.equal(ctx.state.lookingUp, true, '填充期间应禁用查询按钮');
+
+  // 用户换盘：resetDisc 使本次请求作废
+  ctx.resetDisc();
+  assert.equal(ctx.state.disc, null);
+  assert.equal(ctx.state.tracks.length, 0);
+  assert.equal(ctx.state.lookingUp, false);
+
+  releaseQueue.resolve({
+    title: '新专辑', artist: '新艺人', date: '2024',
+    tracks: [{ position: 1, title: '新曲名', artist: '新艺人' }],
+  });
+  await pending;
+
+  assert.equal(els.album.value, '', '换盘后不得写入旧专辑名');
+  assert.equal(els.albumArtist.value, '');
+  assert.equal(els.artist.value, '');
+  assert.equal(els.date.value, '');
+  assert.equal(ctx.state.tracks.length, 0, '换盘后不得恢复旧曲目');
+  assert.ok(!calls.status.includes('cd.statusReleaseApplied'), '不得显示填充成功');
+});
+
+test('异步竞态：旧填充的 finally 不得提前解禁更新的查询请求', async () => {
+  const { ctx, calls, els, releaseQueue, lookupQueue } = makeCdRaceCtx();
+  ctx.state.disc = discSnapshot('a');
+  ctx.state.tracks = [{
+    number: 1, start: 0, end: 10, duration: 10, title: '旧曲名', mbArtist: '', selected: true, row: null,
+  }];
+
+  const fill = ctx.useRelease({ id: 'release-old' });
+  const lookup = ctx.lookupAlbum();
+  assert.equal(calls.lookup, 1);
+  assert.equal(calls.toc, 'toc-a', '查询必须绑定发起时的 TOC');
+  assert.equal(ctx.state.lookingUp, true);
+
+  releaseQueue.resolve({
+    title: '旧专辑', artist: '旧艺人', date: '2001',
+    tracks: [{ position: 1, title: '旧结果', artist: '旧艺人' }],
+  });
+  await fill;
+  assert.equal(els.album.value, '', '被更新请求取代的旧填充不得写表单');
+  assert.equal(ctx.state.lookingUp, true, '旧 finally 不得把新请求的 loading 清掉');
+  assert.equal(els.lookup.disabled, true, '新查询进行中查询按钮必须保持禁用');
+
+  lookupQueue.resolve({ releases: [{ id: 'r2', title: '候选' }] });
+  await lookup;
+  assert.equal(ctx.state.lookingUp, false, '只有最新请求结束时才清 loading');
+  assert.equal(ctx.state.releases.length, 1);
+  assert.equal(calls.renders, 1, '只有最新查询可以渲染候选');
+});
+
+test('异步竞态：重新探测换盘后迟到的 lookup 不渲染候选', async () => {
+  const { ctx, calls, lookupQueue } = makeCdRaceCtx();
+  ctx.state.disc = discSnapshot('a');
+  const pending = ctx.lookupAlbum();
+  assert.equal(calls.lookup, 1);
+
+  // 模拟重新探测：旧结果失效，新盘成为当前盘
+  ctx.invalidateLookup();
+  ctx.state.disc = discSnapshot('b');
+
+  lookupQueue.resolve({ releases: [{ id: 'old', title: '旧盘候选' }] });
+  await pending;
+
+  assert.deepEqual(ctx.state.releases, [], '旧盘候选不得写入');
+  assert.equal(calls.renders, 0, '旧盘候选不得渲染');
 });

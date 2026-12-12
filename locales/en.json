@@ -613,6 +613,7 @@
       "captureFrameFailed": "Failed to capture the frame. Check that there is a picture at that time",
       "recordBusy": "This output file is already being recorded. Stop it before starting again",
       "recordStreamMissing": "The recording output stream does not exist (recording has ended or not started)",
+      "taskBusy": "Another FFmpeg task is already running. Wait for it to finish or cancel it first",
       "imgconvFormat": "Unsupported image format",
       "imgconvQuality": "Invalid quality level",
       "imgconvNoInput": "There are no images to convert"

@@ -65,6 +65,9 @@
     busyRemux: false,
     starting: false,       // 开始流程进行中（防双击重复进入）
     stopping: false,       // 停止流程进行中（防重复停止）
+    acquiring: false,      // 来源采集进行中（防 chooseSource / reacquireSource 并发）
+    captureTicket: 0,      // 来源采集代际：过期回调不得替换或复活采集流
+    micTicket: 0,          // 麦克风授权代际：取消勾选后迟到的流必须关闭
     acceptChunks: false,   // 是否接收分块：recorder 停止落地后关闭，拒绝迟到分块
   };
 
@@ -104,20 +107,31 @@
     const rec = state.recording;
     els.back.classList.toggle('locked', rec || state.starting || state.stopping || state.busyRemux);
     els.start.textContent = rec ? t('record.btnStop') : t('record.btnStart');
-    els.start.disabled = state.starting || state.stopping
+    els.start.disabled = state.starting || state.stopping || state.acquiring
       || (!rec && (!state.captureStream || state.busyRemux));
     els.cancel.classList.toggle('hidden', !rec);
-    els.pickSource.disabled = rec || state.starting || state.busyRemux;
+    els.pickSource.disabled = rec || state.starting || state.acquiring || state.busyRemux;
     els.pickOutfile.disabled = rec || state.starting || state.busyRemux;
-    els.selQuality.disabled = rec || state.starting || state.busyRemux;
-    els.chkSysAudio.disabled = rec;
-    els.chkMic.disabled = rec;
-    els.selMic.disabled = rec || !els.chkMic.checked;
+    els.selQuality.disabled = rec || state.starting || state.acquiring || state.busyRemux;
+    els.chkSysAudio.disabled = rec || state.starting || state.acquiring;
+    els.chkMic.disabled = rec || state.starting;
+    els.selMic.disabled = rec || state.starting || !els.chkMic.checked;
     els.recDot.classList.toggle('hidden', !rec);
     els.recTime.classList.toggle('hidden', !rec);
   }
 
   // ---------- 来源选择 ----------
+  // 采集回调是否还能落地：代际未变且没有进入录制/停止流程
+  function captureCurrent(ticket) {
+    return ticket === state.captureTicket && !state.recording
+      && !state.starting && !state.stopping;
+  }
+
+  // 过期的采集流立即关闭，避免已被放弃的屏幕/窗口采集在后台继续运行
+  function stopCaptureStream(stream) {
+    if (stream) stream.getTracks().forEach((track) => track.stop());
+  }
+
   function setCapture(stream, sourceName) {
     if (state.captureStream) {
       state.captureStream.getTracks().forEach((t) => t.stop());
@@ -156,7 +170,8 @@
   }
 
   async function openSourcePicker() {
-    if (state.recording || state.starting || state.busyRemux) return;
+    if (state.recording || state.starting || state.stopping || state.acquiring
+        || state.busyRemux) return;
     showSourceMessage('record.sourceEnumerating');
     els.sourceModal.classList.remove('hidden');
     let sources;
@@ -193,22 +208,40 @@
   }
 
   async function chooseSource(s) {
+    // 同一时刻只允许一条采集链路：并发 prepare 会互相覆盖主进程登记的来源 id
+    if (state.acquiring || state.recording || state.starting || state.stopping
+        || state.busyRemux) return;
+    const ticket = ++state.captureTicket;
+    state.acquiring = true;
     els.sourceModal.classList.add('hidden');
     els.status.textContent = t('record.statusStartingCapture');
+    updateUI();
     try {
       // 先登记来源，getDisplayMedia 时主进程 handler 按此授予
       await window.ffgui.prepareDesktopSource(s.id);
+      if (!captureCurrent(ticket)) return;
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: true,
         audio: els.chkSysAudio.checked,
       });
+      if (!captureCurrent(ticket)) {
+        stopCaptureStream(stream);
+        return;
+      }
       setCapture(stream, s.name);
       state.sourceId = s.id;
       state.sourceName = s.name;
       els.status.textContent = t('record.statusSourceReady');
     } catch (err) {
+      if (!captureCurrent(ticket)) return;
       els.status.textContent = t('record.errCapture', { err: errText(err) });
       log(t('record.logCaptureFailed', { err: errText(err) }));
+    } finally {
+      // 期间若已有更新的采集接管，不能把它的 acquiring 清掉
+      if (ticket === state.captureTicket) {
+        state.acquiring = false;
+        updateUI();
+      }
     }
   }
 
@@ -216,36 +249,74 @@
   // 来源已失效（如窗口已关闭）时才回退打开选择窗
   async function reacquireSource() {
     if (!state.sourceId) {
-      openSourcePicker();
+      await openSourcePicker();
       return;
     }
+    if (state.acquiring || state.recording || state.starting || state.stopping
+        || state.busyRemux) return;
+    const sourceId = state.sourceId;
+    const sourceName = state.sourceName;
+    const ticket = ++state.captureTicket;
+    state.acquiring = true;
     els.status.textContent = t('record.statusReacquiring');
+    updateUI();
+    let fallback = false;
     try {
-      await window.ffgui.prepareDesktopSource(state.sourceId);
+      await window.ffgui.prepareDesktopSource(sourceId);
+      if (!captureCurrent(ticket)) return;
       const stream = await navigator.mediaDevices.getDisplayMedia({
         video: true,
         audio: els.chkSysAudio.checked,
       });
-      setCapture(stream, state.sourceName);
+      if (!captureCurrent(ticket)) {
+        stopCaptureStream(stream);
+        return;
+      }
+      setCapture(stream, sourceName);
       els.status.textContent = t('record.statusReacquired');
     } catch (err) {
+      if (!captureCurrent(ticket)) return;
       state.sourceId = null;
       els.status.textContent = t('record.errReacquire', { err: errText(err) });
       log(t('record.logReacquireFailed', { err: errText(err) }));
-      openSourcePicker();
+      fallback = true;
+    } finally {
+      if (ticket === state.captureTicket) {
+        state.acquiring = false;
+        updateUI();
+      }
     }
+    // 采集失败后回退到选择窗；放到 finally 之后，避免被 acquiring 自身的防重入挡住
+    if (fallback) await openSourcePicker();
   }
 
   // ---------- 麦克风 ----------
+  // 取麦克风：授权期间勾选被取消/又发起了新的授权时，本次返回的流立即全部关闭，
+  // 且绝不写入 state（否则 UI 会复活一个用户已经取消的麦克风）
   async function acquireMic() {
-    const deviceId = els.selMic.value;
     stopMicStream();
-    state.micStream = await navigator.mediaDevices.getUserMedia({
-      audio: deviceId ? { deviceId: { exact: deviceId } } : true,
-    });
+    const ticket = state.micTicket;
+    const deviceId = els.selMic.value;
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: deviceId ? { deviceId: { exact: deviceId } } : true,
+      });
+    } catch (err) {
+      if (ticket !== state.micTicket || !els.chkMic.checked) return false;
+      throw err;
+    }
+    if (ticket !== state.micTicket || !els.chkMic.checked) {
+      stream.getTracks().forEach((track) => track.stop());
+      return false;
+    }
+    state.micStream = stream;
+    return true;
   }
 
+  // 停止当前麦克风流，并让仍在授权中的 getUserMedia 回调失效
   function stopMicStream() {
+    state.micTicket += 1;
     if (state.micStream) {
       state.micStream.getTracks().forEach((t) => t.stop());
       state.micStream = null;
@@ -311,8 +382,8 @@
 
   async function startRecording() {
     // 防重入：开始流程的异步窗口（保存对话框等）内再次点击直接忽略
-    if (state.starting || state.stopping || state.recording || state.busyRemux
-        || !state.captureStream) return;
+    if (state.starting || state.stopping || state.acquiring || state.recording
+        || state.busyRemux || !state.captureStream) return;
     state.starting = true;
     updateUI();
     try {
@@ -325,7 +396,11 @@
       // 按当前勾选项与所选设备取麦克风
       if (els.chkMic.checked) {
         try {
-          await acquireMic();
+          if (!(await acquireMic())) {
+            // 授权期间用户取消了勾选：本次开始流程作废，迟到的流已在 acquireMic 内关闭
+            els.status.textContent = t('record.statusCancelled');
+            return;
+          }
         } catch (err) {
           els.status.textContent = t('record.errMicUnavailable', { err: errText(err) });
           return;
@@ -545,6 +620,8 @@
     }
   });
   window.addEventListener('unload', () => {
+    // 让仍在授权中的采集/麦克风回调失效，迟到流由回调自己关闭
+    state.captureTicket += 1;
     if (state.captureStream) state.captureStream.getTracks().forEach((t) => t.stop());
     stopMicStream();
   });
@@ -582,8 +659,16 @@
   els.chkMic.addEventListener('change', async () => {
     if (els.chkMic.checked) {
       try {
-        await acquireMic();
+        if (!(await acquireMic())) {
+          updateUI();
+          return;
+        }
         await fillMicDevices();
+        // 枚举期间用户又取消了勾选：不要复活设备行，迟到流已由 stopMicStream 失效
+        if (!els.chkMic.checked) {
+          updateUI();
+          return;
+        }
         els.itemMicDevice.classList.remove('hidden');
       } catch (err) {
         els.chkMic.checked = false;

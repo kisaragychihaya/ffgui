@@ -834,6 +834,13 @@ function isMuxCall(record) {
   return !isAssembleCall(record) && record.args.filter((arg) => arg === '-i').length === 2;
 }
 
+// 输入探测：ffmpeg -i <源>，既没有 -progress 也不是音量探测
+function isVideoProbe(record) {
+  return record.cmd === 'ffmpeg-mock'
+    && !record.args.includes('-progress')
+    && !record.args.includes('volumedetect');
+}
+
 test('流计数：兼容 MP4 track id、MKV 语言标记与纯 WAV，忽略 attached pic 封面', () => {
   const mp4 = dub.countStreams([
     '    Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 1920x1080',
@@ -1004,7 +1011,11 @@ function loadService(options = {}) {
         }
         openServers.delete(server);
       }
-      setImmediate(() => child.emit('exit', 0, 'SIGTERM'));
+      // 真实子进程被 kill 后 exit 与 close 都会触发；探测只监听 close
+      setImmediate(() => {
+        child.emit('exit', 0, 'SIGTERM');
+        child.emit('close', 0, 'SIGTERM');
+      });
     };
     const record = { cmd, args, child, killed: false };
     spawned.push(record);
@@ -1030,13 +1041,16 @@ function loadService(options = {}) {
       // 成品回探：输入路径是本任务刚写出的输出文件
       const input = path.resolve(String(args[args.indexOf('-i') + 1] || ''));
       const isOutput = producedOutputs.has(input);
-      setImmediate(() => {
+      const finishProbe = () => {
         const fallback = isOutput ? OUTPUT_PROBE_STDERR : PROBE_STDERR;
         const custom = isOutput ? options.outputProbeStderr : options.probeStderr;
         child.stderr.emit('data', Buffer.from(custom || fallback));
         // 真实 ffmpeg 在缺输出文件时退出码为 1，stderr 里已含所需信息
         child.emit('close', 1);
-      });
+      };
+      // probeDelayMs：让预检窗口可控，用于并发与预检取消用例
+      if (options.probeDelayMs) setTimeout(finishProbe, options.probeDelayMs);
+      else setImmediate(finishProbe);
       return child;
     }
     // 组装 / 混流：写出输出文件并补进度
@@ -1369,6 +1383,80 @@ test('配音任务：单任务锁，并发提交报 FFGUI_DUB_BUSY', async () =>
   h.cleanup();
 });
 
+test('配音任务：预检未完成时第二个 start 报 FFGUI_DUB_BUSY', async () => {
+  // 探测延迟 300ms：第一个任务停在预检窗口里（尚未发 start、尚未启动引擎）
+  const h = loadService({ probeDelayMs: 300 });
+  const dir = tempDir();
+  const video = path.join(dir, 'movie.mp4');
+  fs.writeFileSync(video, 'video');
+  const subtitle = writeSubtitleFile(dir, [{ startMs: 0, endMs: 1000, text: 'A' }]);
+
+  const first = h.service.start(h.sender, { id: 'job-pre-a', video, subtitle });
+  const deadline = Date.now() + 5000;
+  while (!h.spawned.some(isVideoProbe) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(h.spawned.some(isVideoProbe), '第一个任务应已进入探测预检');
+  assert.equal(h.events.some((event) => event.type === 'start'), false);
+  // 预检阶段也算运行中：taskgate / 关闭窗口询问时不能误判空闲
+  assert.equal(h.service.isRunning(), true);
+
+  await assert.rejects(
+    () => h.service.start(h.sender, { id: 'job-pre-b', video, subtitle }),
+    (err) => err.code === 'FFGUI_DUB_BUSY',
+  );
+
+  // 第二个任务不能覆盖槽位：第一个照常跑完，且只启动一个引擎
+  const result = await first;
+  assert.equal(result.cancelled, false);
+  assert.equal(result.cues, 1);
+  assert.ok(fs.existsSync(result.output));
+  assert.equal(h.spawned.filter((record) => record.cmd !== 'ffmpeg-mock').length, 1);
+  assert.equal(h.service.isRunning(), false);
+  h.cleanup();
+});
+
+test('配音任务：预检阶段取消不启动引擎/合成，活动任务最终释放', async () => {
+  // 探测挂起期间取消：探测子进程被 kill，任务以 cancelled 收尾，不进入下一阶段
+  const h = loadService({ probeDelayMs: 500 });
+  const dir = tempDir();
+  const video = path.join(dir, 'movie.mp4');
+  fs.writeFileSync(video, 'video');
+  const subtitle = writeSubtitleFile(dir, [{ startMs: 0, endMs: 1000, text: 'A' }]);
+
+  const running = h.service.start(h.sender, { id: 'job-pre-cancel', video, subtitle });
+  const deadline = Date.now() + 5000;
+  while (!h.spawned.some(isVideoProbe) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(h.spawned.some(isVideoProbe), '任务应已进入探测预检');
+
+  assert.equal(h.service.cancel('job-pre-cancel'), true);
+  const result = await running;
+  assert.equal(result.cancelled, true);
+  assert.equal(result.output, null);
+  assert.equal(result.cues, 0);
+
+  // 探测子进程被中止；引擎、合成、ffmpeg 执行都没有发生
+  assert.equal(h.spawned.find(isVideoProbe).child.killed, true);
+  assert.equal(h.spawned.filter((record) => record.cmd !== 'ffmpeg-mock').length, 0);
+  assert.equal(h.speechRequests.length, 0);
+  assert.equal(h.spawned.filter((record) => record.args.includes('-progress')).length, 0);
+  assert.equal(h.events.some((event) => event.type === 'start'), false);
+  assert.equal(h.events.some((event) => event.type === 'phase'), false);
+  // 仍以 done(cancelled) 收尾，与运行期取消一致
+  const done = h.events.filter((event) => event.type === 'done');
+  assert.equal(done.length, 1);
+  assert.equal(done[0].cancelled, true);
+  assert.equal(h.service.isRunning(), false);
+
+  // 槽位已释放：新任务可以立刻提交并正常完成
+  const again = await h.service.start(h.sender, { id: 'job-pre-after', video, subtitle });
+  assert.equal(again.cancelled, false);
+  assert.ok(fs.existsSync(again.output));
+  h.cleanup();
+});
+
 test('配音任务：引擎缺失时报 FFGUI_DUB_NO_ENGINE，模型缺失时报 FFGUI_DUB_NO_MODEL', async () => {
   const dir = tempDir();
   const video = path.join(dir, 'movie.mp4');
@@ -1397,6 +1485,8 @@ test('配音任务：视频无法探测时长时报错，不启动引擎', async
     () => h.service.start(h.sender, { id: 'job-z', video, subtitle }),
     (err) => err.code === 'FFGUI_DUB_VIDEO',
   );
+  // 预检失败也必须释放活动任务槽位
+  assert.equal(h.service.isRunning(), false);
   assert.equal(h.spawned.filter((record) => record.cmd !== 'ffmpeg-mock').length, 0);
   h.cleanup();
 });
@@ -1855,6 +1945,39 @@ test('模型下载：取消后中断、删掉半成品、不留模型文件', as
   assert.equal(status.downloading, null);
   assert.equal(status.state, 'no-model');
   assert.equal(h.service.cancelDownload(), false);
+  h.cleanup();
+});
+
+test('模型下载：下载中 isBusy 为真、isRunning 为假，cancelActive 会取消下载', async () => {
+  // 返回一个只吐一块数据、永不结束的响应流，保持下载任务处于进行中
+  const httpsStub = fakeHttps((url, opts, cb) => {
+    const stream = new Readable({ read() {} });
+    stream.statusCode = 200;
+    stream.headers = { 'content-length': '1000000' };
+    stream.push(Buffer.alloc(1024));
+    cb(stream);
+  });
+  const h = loadService({ variant: null, https: httpsStub });
+  assert.equal(h.service.isBusy(), false);
+  assert.equal(h.service.isRunning(), false);
+
+  const running = h.service.download(h.sender, 'Q4_K_M', 'official');
+  const deadline = Date.now() + 10000;
+  while (!h.events.some((event) => event.type === 'download-progress') && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(h.events.some((event) => event.type === 'download-progress'), '应已开始下载');
+  // isRunning 保持原有语义“仅有配音任务”，下载由 isBusy 覆盖
+  assert.equal(h.service.isRunning(), false);
+  assert.equal(h.service.isBusy(), true, '下载中 taskgate 必须看到忙碌');
+
+  // 关闭窗口走 cancelActive：应同时覆盖模型下载（转调 cancelDownload）
+  assert.equal(h.service.cancelActive(), true);
+  const result = await running;
+  assert.equal(result.cancelled, true);
+  assert.equal(h.service.isBusy(), false, '下载收尾后释放忙碌状态');
+  assert.equal(h.service.isRunning(), false);
+  assert.equal(h.service.cancelDownload(), false, '取消已落地，重复取消返回 false');
   h.cleanup();
 });
 

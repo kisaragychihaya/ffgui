@@ -36,14 +36,21 @@ const i18n = {
 };
 
 function createFfmpegStub(options = {}) {
-  const calls = { run: [], outputs: [], cancel: 0, reset: 0 };
+  const calls = { run: [], outputs: [], cancel: 0, reset: 0, begin: 0, end: 0 };
+  const task = { cancelled: Boolean(options.cancelled) };
   const stub = {
     calls,
-    runFfmpegTask: async (task) => {
-      calls.run.push(task);
-      if (options.runTask) return options.runTask(task);
+    runFfmpegTask: async (taskOptions) => {
+      calls.run.push(taskOptions);
+      if (options.runTask) return options.runTask(taskOptions);
       return options.runResult || { ok: true, cancelled: false };
     },
+    // 批量入口应整批持锁，并把同一 task 传给每个文件
+    beginFfmpegTask: () => {
+      calls.begin += 1;
+      return options.busy ? null : task;
+    },
+    endFfmpegTask: () => { calls.end += 1; },
     buildOutputPath: (input, outputDir, format, reserved) => {
       const dir = outputDir || path.dirname(input);
       const output = path.join(dir, `${path.basename(input, path.extname(input))}_ffgui.${format}`);
@@ -249,6 +256,10 @@ test('批量任务：重置取消标记、逐文件分配输出并复用 ffmpeg 
   assert.equal(h.stub.calls.outputs.length, 2);
   assert.equal(h.stub.calls.outputs[0].format, 'ico');
   assert.equal(h.stub.calls.run.length, 2);
+  assert.equal(h.stub.calls.begin, 1, '整批任务只占一次锁');
+  assert.equal(h.stub.calls.end, 1, '任务收尾必须释放锁');
+  assert.equal(h.stub.calls.run[0].task, h.stub.calls.run[1].task,
+    '批内文件必须复用同一个任务对象，避免重入抢锁');
   for (let i = 0; i < 2; i += 1) {
     assert.equal(h.stub.calls.outputs[i].outputDir, job.outputDir);
     assert.equal(h.stub.calls.outputs[i].output.startsWith(job.outputDir), true);
@@ -319,6 +330,23 @@ test('批量任务：取消时停止后续文件并透传取消结果', async ()
     { inputs: [INPUT, 'C:\\pics\\second.png'], format: 'png' });
   assert.equal(outcome.cancelled, true);
   assert.equal(cancelled.stub.calls.run.length, 1, '首个文件取消后不得继续下一个');
+});
+
+test('批量任务：已有 ffmpeg 任务运行时拒绝并返回 busy', async () => {
+  const h = loadImgconv({ busy: true });
+  const events = [];
+  const result = await h.api.runImgconv(
+    { isDestroyed: () => false, send: (channel, event) => events.push({ channel, event }) },
+    { inputs: [INPUT], format: 'png' });
+  assert.equal(result.done, 0);
+  assert.equal(result.busy, true);
+  assert.equal(h.stub.calls.begin, 1);
+  assert.equal(h.stub.calls.end, 0, '未取得锁时不得释放别人的任务');
+  assert.equal(h.stub.calls.run.length, 0, '忙碌时不得启动 ffmpeg');
+  assert.equal(events.length, 1);
+  assert.equal(events[0].channel, 'ffgui:imgconv-event');
+  assert.equal(events[0].event.type, 'file-error');
+  assert.match(events[0].event.error, /main\.err\.taskBusy/);
 });
 
 test('IPC：注册三个通道，图片多选、转换与取消分别接入', async () => {

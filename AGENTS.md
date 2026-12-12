@@ -27,7 +27,7 @@ FFGui 是基于 Electron 的桌面音视频工具箱（GUI for FFmpeg），LGPL-
 2. 主进程/preload 为 CommonJS `require`；渲染进程脚本是无模块 IIFE；HTML 的 CSP 不要放宽
 3. 渲染进程不得直接访问 Node API，一切跨进程能力走 `window.ffgui`（preload contextBridge）
 4. ffmpeg 日志走 stderr、进度走 stdout（`-progress pipe:1`）按行解析；新增转码功能复用 `runFfmpegTask` 的 spawn/解析模式（main/ffmpeg.js）
-5. 输出命名：与源同目录同格式自动加 `_ffgui` 后缀（buildOutputPath）；合并固定 `merged_<时间戳>`；录屏固定 `record_<时间戳>.webm`；转码/合并/截取传 `-n`，不要改回无条件 `-y`
+5. 输出命名：与源同目录同格式自动加 `_ffgui` 后缀（buildOutputPath）；合并固定 `merged_<时间戳>`；录屏固定 `record_<时间戳>.webm`；转码/合并/截取/录屏转 MP4 传 `-n`，不要改回无条件 `-y`
 
 ## 安全注意事项
 
@@ -46,7 +46,7 @@ FFGui 是基于 Electron 的桌面音视频工具箱（GUI for FFmpeg），LGPL-
 ## 构建与测试速查
 
 - `npm install` / `npm start`（开发）/ `npm run package` / `npm run make`（NSIS 安装包）
-- `npm test` — regression + i18n + cdrip + cd-ui + dub + imgconv + updater + build-delta（需 PATH 有 ffmpeg/ffprobe 或 `FFMPEG` / `FFPROBE` 环境变量；updater/build-delta 为 vm+mock 测试，不依赖 ffmpeg）
+- `npm test` — regression + i18n + cdrip + cd-ui + record-ui + merge-ui + dub + dub-ui + imgconv + updater + build-delta + taskgate（需 PATH 有 ffmpeg/ffprobe 或 `FFMPEG` / `FFPROBE` 环境变量；updater/build-delta/taskgate 与三个 `*-ui` 竞态测试为 vm+mock 测试，不依赖 ffmpeg）
 - 光盘侧车与页面专项：`node --test scripts/disc.test.cjs scripts/disc-sidecar.test.cjs scripts/disc-ui.test.cjs`；Rust 侧车 `cd native/ffgui-disc && cargo test --locked`
 - TTS 引擎编译：`node scripts/build-tts.cjs [--backend vulkan|cpu] [--arch x64|arm64] [--no-native]`（分发构建必须 `--no-native`）
 - 发布与 CI 细节见 **docs/build-release.md**；测试体系、手工验证清单、已知限制见 **docs/testing.md**

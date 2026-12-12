@@ -141,8 +141,9 @@ function loadUpdater(options = {}) {
     __dirname: path.join(repo, 'main'),
     Buffer,
     URL,
-    setTimeout,
-    clearTimeout,
+    // 下载看门狗用假定时器：用例手动触发 60s 空闲超时，不必真等
+    setTimeout: options.setTimeout || setTimeout,
+    clearTimeout: options.clearTimeout || clearTimeout,
     setImmediate,
   };
   vm.createContext(ctx);
@@ -1051,4 +1052,195 @@ test('启动清理：链式 pending 的所有跳保留，过期脚本与旧包�
   assert.equal(fs.existsSync(path.join(h.updatesDir, 'delta-update-0.7.4-x64.exe')), false);
   assert.equal(h.api.getState().state, 'downloaded');
   assert.equal(h.api.getState().apply, 'delta');
+});
+
+// ---------- 下载：响应体空闲看门狗 ----------
+
+// 假定时器：记录模块里的 setTimeout/clearTimeout，用例手动触发，避免真等 60s
+function fakeTimers() {
+  const timers = [];
+  const state = {
+    timers,
+    setTimeout: (fn, ms) => {
+      const timer = { fn, ms, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimeout: (timer) => {
+      if (timer) timer.cleared = true;
+    },
+    pending: () => timers.filter((timer) => !timer.cleared),
+    idlePending: (ms = 60000) => state.pending().filter((timer) => timer.ms === ms),
+  };
+  return state;
+}
+
+// 响应头已到、响应体永不出数据（代理/中间层静默丢包式的挂起）
+function hangingResponse(headers = { 'content-length': '1024' }) {
+  const stream = new Readable({ read() {} });
+  stream.statusCode = 200;
+  stream.headers = headers;
+  return stream;
+}
+
+async function waitFor(predicate, label = '条件') {
+  for (let i = 0; i < 400; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`等待${label}超时`);
+}
+
+test('下载看门狗：响应头后挂起 60s 无数据即中止，失败后下次检查可重试', async () => {
+  const timers = fakeTimers();
+  const bodies = [];
+  const { https, assetRequests } = fullReleaseHttps({
+    onAsset: (record, cb, index) => {
+      if (index === 1) {
+        const res = hangingResponse();
+        bodies.push(res);
+        cb(res);
+        return;
+      }
+      cb(fakeResponse({ statusCode: 200, headers: { 'content-length': '4' }, body: 'FULL' }));
+    },
+  });
+  const h = loadUpdater({ https, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const target = path.join(h.updatesDir, 'FFGui-0.8.0-x64-Setup.exe');
+
+  const first = h.api.checkForUpdates(true);
+  await waitFor(() => timers.idlePending().length > 0, '空闲看门狗挂载');
+  assert.equal(timers.idlePending()[0].ms, 60000, '看门狗窗口应是 60s');
+  // 用例主动触发超时（不真等 60s）
+  timers.idlePending()[0].fn();
+  await first;
+
+  assert.equal(bodies[0].destroyed, true, '看门狗必须销毁挂起的响应体');
+  assert.equal(assetRequests.length, 1);
+  assert.equal(h.lastEvent().state, 'error');
+  assert.equal(h.lastEvent().error, 'FFGUI_UPDATE_NETWORK');
+  assert.equal(h.events.filter((event) => event.state === 'error').length, 1,
+    '超时/流错误/pipeline 回调只能触发一次失败');
+  assert.equal(fs.existsSync(target), false, '失败不能把半截 .partial 当成安装包');
+
+  // downloadFailed 已清 activeDownload：同一次会话内再次检查能重新下载
+  await h.api.checkForUpdates(true);
+  assert.equal(assetRequests.length, 2, '失败后必须允许重试');
+  assert.equal(h.api.getState().state, 'downloaded');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'FULL');
+  assert.equal(timers.idlePending().length, 0, '成功后不能留下未清的看门狗');
+  assertAllPayloads(h.events);
+});
+
+test('下载看门狗：每收到数据就重置，长下载不因总时长被掐', async () => {
+  const timers = fakeTimers();
+  const { https } = fullReleaseHttps({
+    onAsset: (record, cb) => {
+      const res = new Readable({ read() {} });
+      res.statusCode = 200;
+      res.headers = { 'content-length': '8' };
+      cb(res);
+      setImmediate(() => res.push(Buffer.from('ABCD')));
+      setImmediate(() => res.push(Buffer.from('EFGH')));
+      setImmediate(() => res.push(null));
+    },
+  });
+  const h = loadUpdater({ https, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const target = path.join(h.updatesDir, 'FFGui-0.8.0-x64-Setup.exe');
+
+  await h.api.checkForUpdates(true);
+
+  assert.equal(fs.readFileSync(target, 'utf8'), 'ABCDEFGH');
+  assert.equal(h.api.getState().state, 'downloaded');
+  const armed = timers.timers.filter((timer) => timer.ms === 60000);
+  assert.ok(armed.length >= 2, '持续收到数据时必须不断重置计时（只限空闲，不限总时长）');
+  assert.ok(armed.slice(0, -1).every((timer) => timer.cleared), '先前的看门狗要被替换掉');
+  assert.equal(timers.pending().length, 0);
+});
+
+test('Range 续传不回归：206 追加写入并改名（看门狗不干扰正常下载）', async () => {
+  const timers = fakeTimers();
+  const { https, assetRequests } = fullReleaseHttps({
+    onAsset: (record, cb) => {
+      assert.equal(record.headers.Range, 'bytes=4-');
+      cb(fakeResponse({
+        statusCode: 206,
+        headers: { 'content-length': '6', 'content-range': 'bytes 4-9/10' },
+        body: 'TAIL!!',
+      }));
+    },
+  });
+  const h = loadUpdater({ https, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  fs.mkdirSync(h.updatesDir, { recursive: true });
+  const target = path.join(h.updatesDir, 'FFGui-0.8.0-x64-Setup.exe');
+  fs.writeFileSync(`${target}.partial`, 'HEAD');
+
+  await h.api.checkForUpdates(true);
+
+  assert.equal(assetRequests.length, 1, '正常 206 只能请求一次，不能被看门狗触发重下');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'HEADTAIL!!');
+  assert.equal(fs.existsSync(`${target}.partial`), false);
+  assert.equal(h.api.getState().state, 'downloaded');
+  assert.equal(timers.pending().length, 0);
+});
+
+// ---------- 全量包资产：架构兜底 ----------
+
+// 多个全量安装包资产：按请求地址回不同内容，用来断言实际选中哪一个
+function multiAssetReleaseHttps({ assets, version = '0.8.0' }) {
+  const assetRequests = [];
+  const https = fakeHttps((record, cb) => {
+    if (record.url === RELEASE_API) {
+      cb(fakeResponse({ statusCode: 200, body: releaseBody(version, assets) }));
+      return;
+    }
+    assetRequests.push(record);
+    cb(fakeResponse({ statusCode: 200, headers: { 'content-length': '4' }, body: 'FULL' }));
+  });
+  return { https, assetRequests };
+}
+
+// 资产名与预期不同（版本号带 v），只能走到兜底匹配
+const ARCH_ASSETS = [
+  asset('FFGui-v0.8.0-arm64-Setup.exe', 'https://dl.example.com/arm64.exe'),
+  asset('FFGui-v0.8.0-x64-Setup.exe', 'https://dl.example.com/x64.exe'),
+];
+
+test('全量包兜底：x64 不会选中排列在前的 arm64 安装包', async () => {
+  const { https, assetRequests } = multiAssetReleaseHttps({ assets: ARCH_ASSETS });
+  const h = loadUpdater({ https, arch: 'x64' });
+
+  await h.api.checkForUpdates(true);
+
+  assert.equal(assetRequests.length, 1);
+  assert.equal(assetRequests[0].url, 'https://dl.example.com/x64.exe');
+  assert.equal(h.api.getState().state, 'downloaded');
+  assert.equal(h.api.getState().apply, 'full');
+  assert.equal(fs.readFileSync(path.join(h.updatesDir, 'FFGui-v0.8.0-x64-Setup.exe'), 'utf8'), 'FULL');
+  assertAllPayloads(h.events);
+});
+
+test('全量包兜底：arm64 机器选中 arm64 安装包', async () => {
+  const { https, assetRequests } = multiAssetReleaseHttps({ assets: ARCH_ASSETS });
+  const h = loadUpdater({ https, arch: 'arm64' });
+
+  await h.api.checkForUpdates(true);
+
+  assert.equal(assetRequests[0].url, 'https://dl.example.com/arm64.exe');
+  assert.equal(h.api.getState().state, 'downloaded');
+});
+
+test('全量包兜底：只有异架构安装包时不下载，报网络错误', async () => {
+  const { https, assetRequests } = multiAssetReleaseHttps({
+    assets: [asset('FFGui-v0.8.0-arm64-Setup.exe', 'https://dl.example.com/arm64.exe')],
+  });
+  const h = loadUpdater({ https, arch: 'x64' });
+
+  await h.api.checkForUpdates(true);
+
+  assert.equal(assetRequests.length, 0, '架构不符的安装包一律不下载');
+  assert.equal(h.lastEvent().state, 'error');
+  assert.equal(h.lastEvent().error, 'FFGUI_UPDATE_NETWORK');
+  assert.equal(h.api.getState().state, 'error');
+  assert.equal(h.spawnCalls.length, 0);
 });

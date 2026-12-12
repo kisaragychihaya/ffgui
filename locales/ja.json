@@ -613,6 +613,7 @@
       "captureFrameFailed": "フレームのキャプチャに失敗しました。その時点に映像があるか確認してください",
       "recordBusy": "この出力ファイルは録画中です。停止してから開始してください",
       "recordStreamMissing": "録画出力ストリームがありません（録画が終了済みか未開始です）",
+      "taskBusy": "別の FFmpeg タスクが実行中です。終了を待つか、先にキャンセルしてください",
       "imgconvFormat": "未対応の画像形式です",
       "imgconvQuality": "画質レベルが無効です",
       "imgconvNoInput": "変換できる画像ファイルがありません"

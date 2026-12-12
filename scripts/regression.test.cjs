@@ -15,11 +15,13 @@ const ffprobe = process.env.FFPROBE || 'ffprobe';
 const source = fs.readFileSync(path.join(repo, 'main/ffmpeg.js'), 'utf8');
 const quiet = { log() {} };
 function load(overrides = {}) {
+  // fs 覆盖只给录屏用例用（模拟 createWriteStream / rename 失败），其余走真实 fs
+  const { fs: fsOverride, ...childOverrides } = overrides;
   const childProcess = {
     ...cp,
     execFile: (_, ...args) => cp.execFile(ffmpeg, ...args),
     spawn: (_, ...args) => cp.spawn(ffmpeg, ...args),
-    ...overrides,
+    ...childOverrides,
   };
   const ctx = {
     require: (n) => n === 'electron'
@@ -27,12 +29,16 @@ function load(overrides = {}) {
       : n === 'child_process' ? childProcess
         // 主进程文案走 locales/<lng>.json；vm 沙箱里的相对 require 需按仓库根解析
         : n === './i18n' ? require(path.join(repo, 'main', 'i18n.js'))
-          : require(n),
+          : n === 'fs' ? fsOverride || fs
+            : require(n),
     process, console: quiet, module: { exports: {} },
+    Buffer, setTimeout, clearTimeout, setImmediate,
   };
   vm.createContext(ctx);
   vm.runInContext(source + '\nmodule.exports = {buildArgs, buildClipArgs, buildMergeArgs, buildOutputPath, '
-    + 'pathKey, probeFile, validateAudioSelection, runFfmpegTask, runJob, cancelCurrentTask};', ctx);
+    + 'pathKey, probeFile, validateAudioSelection, runFfmpegTask, runJob, runSingleFileConversion, '
+    + 'cancelCurrentTask, isTaskRunning, resetCancel, isCancelled, isRecording, startRecord, '
+    + 'writeRecordChunk, finishRecord, discardRecord, discardOpenRecords, remuxRecordInPlace, getCapabilities, clearCapsCache, probeMediaFiles, captureFrameToFile, beginFfmpegTask, endFfmpegTask, fileUrlForPath};', ctx);
   return ctx.module.exports;
 }
 const api = load();
@@ -345,6 +351,361 @@ test('取消任务时删除本次产生的半成品，不误删任务开始前�
     assert.equal(result.ok, ok, `${name} 结果应为 ${ok}`);
     assert.equal(fs.existsSync(file), true, `${name} 不应被删除`);
   }
+});
+
+// 全局 FFmpeg 任务槽位：同一时刻只允许一个任务，句柄与取消标记按任务隔离
+function mockChild() {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.killed = false;
+  child.kill = () => { child.killed = true; };
+  return child;
+}
+
+test('任务互斥：第二个并发任务被拒绝且不再 spawn，首个结束后才可再启动', async () => {
+  const children = [];
+  const mock = load({ spawn: () => { const child = mockChild(); children.push(child); return child; } });
+  const events = [];
+  const start = (label) => mock.runFfmpegTask({
+    args: [], index: 0, label, output: path.join(temp, `mutex-${label}.mkv`),
+    getDuration: () => 10, send: (e) => events.push(e), taskName: '测试',
+  });
+
+  const first = start('first');
+  assert.equal(mock.isTaskRunning(), true, '任务启动后立即可见');
+  assert.equal(children.length, 1);
+
+  const second = await start('second');
+  assert.equal(second.ok, false, '第二个任务必须被拒绝');
+  assert.equal(second.busy, true, '拒绝原因须标记 busy');
+  assert.equal(children.length, 1, '被拒绝的任务不得 spawn 子进程');
+  assert.ok(events.some((e) => e.type === 'file-error' && /FFmpeg/.test(e.error)),
+    '被拒绝方须收到本地化错误事件');
+
+  children[0].stdout.emit('data', Buffer.from('progress=end\n'));
+  children[0].emit('close', 0);
+  assert.equal((await first).ok, true);
+  assert.equal(mock.isTaskRunning(), false, '任务结束后释放槽位');
+
+  const third = start('third');
+  assert.equal(children.length, 2, '首个任务结束后应允许新任务');
+  assert.equal(mock.isTaskRunning(), true);
+  children[1].stdout.emit('data', Buffer.from('progress=end\n'));
+  children[1].emit('close', 0);
+  assert.equal((await third).ok, true);
+});
+
+test('旧任务迟到的 close 不影响新任务的句柄与运行状态', async () => {
+  const children = [];
+  const mock = load({ spawn: () => { const child = mockChild(); children.push(child); return child; } });
+  const start = (name) => mock.runFfmpegTask({
+    args: [], index: 0, label: name, output: path.join(temp, `${name}.mkv`),
+    getDuration: () => 1, send: () => {}, taskName: '测试',
+  });
+
+  const first = start('old-task');
+  const oldChild = children[0];
+  oldChild.stdout.emit('data', Buffer.from('progress=end\n'));
+  oldChild.emit('close', 0);
+  assert.equal((await first).ok, true);
+  assert.equal(mock.isTaskRunning(), false);
+
+  const second = start('new-task');
+  const newChild = children[1];
+  assert.equal(mock.isTaskRunning(), true);
+  // 模拟旧子进程再次派发 close（迟到/重复事件）
+  oldChild.emit('close', 1);
+  assert.equal(mock.isTaskRunning(), true, '旧任务 close 不得清空新任务状态');
+
+  mock.cancelCurrentTask();
+  assert.equal(newChild.killed, true, '取消必须作用在新任务子进程');
+  assert.equal(oldChild.killed, false, '旧任务子进程不应被再次取消');
+
+  newChild.emit('close', 1);
+  const result = await second;
+  assert.equal(result.cancelled, true);
+  assert.equal(mock.isTaskRunning(), false);
+});
+
+test('取消标记只属于当前任务，不污染后续任务', async () => {
+  const children = [];
+  const mock = load({ spawn: () => { const child = mockChild(); children.push(child); return child; } });
+  const start = (name) => mock.runFfmpegTask({
+    args: [], index: 0, label: name, output: path.join(temp, `${name}-cancel.mkv`),
+    getDuration: () => 1, send: () => {}, taskName: '测试',
+  });
+
+  const first = start('cancelled');
+  mock.cancelCurrentTask();
+  assert.equal(children[0].killed, true);
+  children[0].emit('close', 1);
+  assert.equal((await first).cancelled, true);
+  assert.equal(mock.isCancelled(), false, '任务结束后不再残留取消标记');
+
+  const second = start('fresh');
+  assert.equal(mock.isCancelled(), false, '新任务必须从干净状态开始');
+  children[1].stdout.emit('data', Buffer.from('progress=end\n'));
+  children[1].emit('close', 0);
+  const result = await second;
+  assert.equal(result.ok, true, '上一任务的取消不得让新任务误判为已取消');
+  assert.equal(result.cancelled, undefined);
+});
+
+test('探测/初始化阶段即视为运行中，取消后不再 spawn 子进程', async () => {
+  const probeCallbacks = [];
+  let spawnCalls = 0;
+  const mock = load({
+    execFile: (_file, _args, _opts, cb) => { probeCallbacks.push(cb); },
+    spawn: () => { spawnCalls += 1; throw new Error('探测阶段取消后不应 spawn'); },
+  });
+  const events = [];
+  const job = { format: 'mp4', vcodec: 'copy', acodec: 'copy' };
+  const pending = mock.runSingleFileConversion({
+    job,
+    input: dual,
+    output: path.join(temp, 'probe-cancel.mp4'),
+    send: (e) => events.push(e),
+  });
+
+  assert.equal(probeCallbacks.length, 1, '任务入口应先进入探测');
+  assert.equal(mock.isTaskRunning(), true, '探测阶段必须报告运行中');
+
+  const rejected = await mock.runSingleFileConversion({
+    job, input: dual, output: path.join(temp, 'probe-busy.mp4'), send: () => {},
+  });
+  assert.equal(rejected.busy, true, '探测期间并发任务必须被拒');
+  assert.equal(rejected.ok, false);
+
+  mock.cancelCurrentTask();
+  // 探测返回可识别的音视频流，随后应被取消标记拦截
+  probeCallbacks[0](null, '',
+    'Duration: 00:00:10.00\nStream #0:0: Video: h264, yuv420p, 160x120\nStream #0:1: Audio: aac, 44100 Hz\n');
+  const result = await pending;
+  assert.equal(result.cancelled, true, '探测阶段取消必须返回取消结果');
+  assert.equal(spawnCalls, 0, '取消发生在探测阶段时不得启动子进程');
+  assert.equal(mock.isTaskRunning(), false, '任务结束后释放槽位');
+  assert.equal(events.some((e) => e.type === 'file-start'), false, '未 spawn 不应发 file-start');
+});
+
+// ---------- 能力探测 / 有界并发（vm + mock execFile） ----------
+
+const CAPS_CACHE = path.join(temp, 'ffmpeg-caps.json');
+const CAPS_VERSION = 'ffmpeg version 7.1-test Copyright (c) 2000-2026';
+const CAPS_HWACCELS = 'Hardware acceleration methods:\nvulkan\nd3d11va\n';
+const CAPS_ENCODERS = [
+  'Encoders:',
+  ' V..... = Video',
+  ' A..... = Audio',
+  ' ------',
+  ' V....D libx264              libx264 H.264 / AVC',
+  ' V....D h264_nvenc           NVIDIA NVENC H.264 encoder',
+  ' V....D hevc_nvenc           NVIDIA NVENC hevc encoder',
+  ' V....D h264_qsv             Intel Quick Sync H.264 encoder',
+  ' V....D h264_amf             AMD AMF H.264 encoder',
+  ' V....D h264_vaapi           VAAPI H.264 encoder',
+  ' A....D aac                  AAC encoder',
+].join('\n');
+const CAPS_FORMATS = [
+  'File formats:',
+  ' D.. = Demuxing supported',
+  ' .E. = Muxing supported',
+  ' -------',
+  ' DE matroska,webm    Matroska / WebM',
+  '  E mp4              MP4 (MPEG-4 Part 14)',
+].join('\n');
+const HW_NAMES = ['h264_nvenc', 'hevc_nvenc', 'h264_qsv', 'h264_amf', 'h264_vaapi'];
+
+// 能力探测用的假 execFile：按参数回固定输出并统计调用次数
+function capsExecFile(calls) {
+  return (_file, args, _opts, cb) => {
+    let stdout = '';
+    let stderr = '';
+    if (args.includes('-c:v')) calls.test += 1;
+    else if (args.includes('-version')) { calls.version += 1; stdout = `${CAPS_VERSION}\n`; }
+    else if (args.includes('-hwaccels')) { calls.hwaccels += 1; stderr = CAPS_HWACCELS; }
+    else if (args.includes('-encoders')) { calls.encoders += 1; stdout = CAPS_ENCODERS; }
+    else { calls.formats += 1; stdout = CAPS_FORMATS; }
+    setImmediate(() => cb(null, stdout, stderr));
+  };
+}
+
+async function waitFor(predicate, label = '条件') {
+  for (let i = 0; i < 400; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail(`等待${label}超时`);
+}
+
+test('能力探测：并发 getCapabilities 只完整探测一次，之后命中缓存只校验版本', async () => {
+  fs.rmSync(CAPS_CACHE, { force: true });
+  const calls = { version: 0, hwaccels: 0, encoders: 0, formats: 0, test: 0 };
+  const mock = load({ execFile: capsExecFile(calls) });
+
+  const [a, b, c] = await Promise.all([
+    mock.getCapabilities(), mock.getCapabilities(), mock.getCapabilities(),
+  ]);
+  assert.equal(a, b, '并发调用必须共用同一次探测');
+  assert.equal(b, c);
+  assert.deepEqual(calls, { version: 1, hwaccels: 1, encoders: 1, formats: 1, test: HW_NAMES.length });
+  assert.equal(a.version, '7.1-test Copyright (c) 2000-2026');
+  assert.deepEqual([...a.hwaccels], ['vulkan', 'd3d11va']);
+  assert.deepEqual([...a.encoders.video].map((e) => e.name),
+    ['libx264', ...HW_NAMES]);
+  assert.deepEqual([...a.muxers].map((m) => m.name), ['matroska', 'webm', 'mp4']);
+  assert.equal(JSON.parse(fs.readFileSync(CAPS_CACHE, 'utf8')).cacheVersion, 4);
+
+  // 串行第二次：缓存版本一致，只跑 -version 校验，不再试编码
+  const again = await mock.getCapabilities();
+  assert.equal(again.version, a.version);
+  assert.deepEqual(calls, { version: 2, hwaccels: 1, encoders: 1, formats: 1, test: HW_NAMES.length });
+  assert.deepEqual(fs.readdirSync(temp).filter((n) => n.startsWith('ffmpeg-caps.json.')), [],
+    '原子写缓存不得留下临时文件');
+  fs.rmSync(CAPS_CACHE, { force: true });
+});
+
+test('能力探测：clearCapsCache 后旧探测不写缓存，下一次调用重新探测', async () => {
+  fs.rmSync(CAPS_CACHE, { force: true });
+  const baseCalls = [];
+  let autoAnswer = false;
+  const answer = ({ args, cb }, tag) => {
+    if (args.includes('-version')) return cb(null, `ffmpeg version ${tag}\n`, '');
+    if (args.includes('-hwaccels')) return cb(null, '', CAPS_HWACCELS);
+    if (args.includes('-encoders')) return cb(null, CAPS_ENCODERS, '');
+    return cb(null, CAPS_FORMATS, '');
+  };
+  const mock = load({
+    execFile: (_file, args, _opts, cb) => {
+      if (args.includes('-c:v')) {
+        setImmediate(() => cb(null, '', ''));
+        return;
+      }
+      if (autoAnswer) {
+        setImmediate(() => answer({ args, cb }, 'new-gen'));
+        return;
+      }
+      baseCalls.push({ args, cb });
+    },
+  });
+
+  const first = mock.getCapabilities();
+  await waitFor(() => baseCalls.length === 4, '第一代探测发起');
+  assert.equal(mock.clearCapsCache(), true);
+  assert.equal(fs.existsSync(CAPS_CACHE), false, '清理后缓存文件要删掉');
+
+  const second = mock.getCapabilities();
+  await waitFor(() => baseCalls.length === 8, '清理后重新探测');
+  assert.equal(fs.existsSync(CAPS_CACHE), false, '第二代探测完成前不应有缓存');
+
+  // 先让旧代返回：原调用者拿到旧结果，但不得写回缓存
+  baseCalls.slice(0, 4).forEach((entry) => answer(entry, 'old-gen'));
+  const oldCaps = await first;
+  assert.equal(oldCaps.version, 'old-gen');
+  assert.ok(!fs.existsSync(CAPS_CACHE), '清理前发起的探测不得写回缓存');
+
+  baseCalls.slice(4, 8).forEach((entry) => answer(entry, 'new-gen'));
+  const newCaps = await second;
+  assert.equal(newCaps.version, 'new-gen');
+  assert.equal(JSON.parse(fs.readFileSync(CAPS_CACHE, 'utf8')).version, 'new-gen');
+
+  // 之后再调用直接命中新缓存（只校验版本）
+  autoAnswer = true;
+  const third = await mock.getCapabilities();
+  assert.equal(third.version, 'new-gen');
+  fs.rmSync(CAPS_CACHE, { force: true });
+});
+
+test('硬件编码器试编码：峰值并发不超过 2，broken 标记落在正确的编码器上', async () => {
+  fs.rmSync(CAPS_CACHE, { force: true });
+  // 完成顺序与输入顺序相反：结果若按完成顺序回填，broken 会标错人
+  const delays = { h264_nvenc: 20, hevc_nvenc: 15, h264_qsv: 10, h264_amf: 5, h264_vaapi: 1 };
+  let inFlight = 0;
+  let peak = 0;
+  const tested = [];
+  const mock = load({
+    execFile: (_file, args, _opts, cb) => {
+      if (!args.includes('-c:v')) {
+        if (args.includes('-version')) return setImmediate(() => cb(null, `${CAPS_VERSION}\n`, ''));
+        if (args.includes('-hwaccels')) return setImmediate(() => cb(null, '', CAPS_HWACCELS));
+        if (args.includes('-encoders')) return setImmediate(() => cb(null, CAPS_ENCODERS, ''));
+        return setImmediate(() => cb(null, CAPS_FORMATS, ''));
+      }
+      const name = args[args.indexOf('-c:v') + 1];
+      tested.push(name);
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      setTimeout(() => {
+        inFlight -= 1;
+        cb(name === 'h264_amf' ? new Error('no device') : null, '', '');
+      }, delays[name]);
+    },
+  });
+
+  const caps = await mock.getCapabilities();
+
+  assert.equal(peak, 2, '试编码并发上限为 2');
+  assert.equal(tested.length, HW_NAMES.length);
+  assert.deepEqual([...tested].sort(), HW_NAMES.slice().sort());
+  assert.deepEqual([...caps.encoders.video.filter((e) => e.broken)].map((e) => e.name),
+    ['h264_amf'], 'broken 必须跟着编码器走，不能按完成顺序错位');
+  assert.deepEqual([...caps.encoders.video].map((e) => e.name), ['libx264', ...HW_NAMES]);
+  fs.rmSync(CAPS_CACHE, { force: true });
+});
+
+test('媒体探测：并发不超过 4、结果顺序与输入一致，合并/探测 IPC 走同一实现', async () => {
+  const files = Array.from({ length: 9 }, (_, i) => path.join(temp, `probe-order-${i}.mkv`));
+  let inFlight = 0;
+  let peak = 0;
+  const mock = load({
+    execFile: (_file, args, _opts, cb) => {
+      const file = args[args.indexOf('-i') + 1];
+      const index = Number(/probe-order-(\d+)\.mkv$/.exec(file)[1]);
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      // 完成顺序与输入顺序相反
+      setTimeout(() => {
+        inFlight -= 1;
+        cb(null, '', `Duration: 00:00:0${index + 1}.00\n`
+          + 'Stream #0:0: Video: h264, yuv420p, 160x120\n'
+          + 'Stream #0:1: Audio: aac, 44100 Hz\n');
+      }, 10 - index);
+    },
+  });
+
+  const infos = await mock.probeMediaFiles(files);
+
+  assert.equal(infos.length, files.length);
+  assert.equal(peak, 4, '媒体探测并发上限为 4');
+  infos.forEach((info, i) => {
+    assert.equal(info.file, files[i], `第 ${i} 项必须是第 ${i} 个输入`);
+    assert.equal(info.duration, i + 1);
+    assert.equal(info.hasVideo, true);
+    assert.equal(info.hasAudio, true);
+  });
+  // 合并入口与 probeMedia IPC 都改用有界探测（不再 Promise.all 全开）
+  assert.match(source, /mapWithConcurrency\(job\.inputs, PROBE_CONCURRENCY, probeFile\)/);
+  assert.match(source, /ipcMain\.handle\('ffgui:probeMedia', \(_event, files\) => probeMediaFiles\(files\)\)/);
+});
+
+test('能力缓存：写入失败清理临时文件，调用方仍拿到探测结果', async () => {
+  fs.rmSync(CAPS_CACHE, { force: true });
+  const calls = { version: 0, hwaccels: 0, encoders: 0, formats: 0, test: 0 };
+  const mock = load({
+    execFile: capsExecFile(calls),
+    fs: {
+      ...fs,
+      renameSync: () => { throw new Error('EPERM: 模拟 rename 失败'); },
+    },
+  });
+
+  const caps = await mock.getCapabilities();
+
+  assert.equal(caps.version, '7.1-test Copyright (c) 2000-2026');
+  assert.equal(calls.encoders, 1);
+  assert.deepEqual(fs.readdirSync(temp).filter((n) => n.startsWith('ffmpeg-caps.json.')), [],
+    '写失败必须删掉临时文件');
+  assert.equal(fs.existsSync(CAPS_CACHE), false, '写失败不应留下主缓存文件');
 });
 
 function extractFunction(src, name) {
@@ -902,4 +1263,476 @@ test('裁剪与直接复制视频流同存必须报错，无 crop 时复制不�
   // 非法 crop 即使在纯音频分支也应拒绝（校验不依赖输出类型）
   assert.throws(() => api.buildArgs({ format: 'm4a', vcodec: 'none', acodec: 'aac',
     crop: { x: 0, y: 0, w: 0.5 } }, dual, 'unused.mp4'), /裁剪区域/);
+});
+
+// ---------- 录屏写盘 / 收尾 / 重封装 ----------
+
+// 假写流：可控制 open 时机与写/结束报错，覆盖真实 fs 难注入的失败路径
+function fakeRecordStream({ open = 'async', writeError = null, endError = null, order = 'error-first' } = {}) {
+  const stream = new EventEmitter();
+  stream.destroyed = false;
+  stream.closed = false;
+  stream.writableEnded = false;
+  stream.write = (buf, cb) => {
+    setImmediate(() => { if (cb) cb(writeError); });
+    return true;
+  };
+  stream.end = (cb) => {
+    stream.writableEnded = true;
+    setImmediate(() => {
+      if (endError && order === 'error-first') stream.emit('error', endError);
+      if (cb) cb();
+      if (endError && order === 'error-last') stream.emit('error', endError);
+    });
+  };
+  stream.destroy = () => {
+    stream.destroyed = true;
+    setImmediate(() => {
+      stream.closed = true;
+      stream.emit('close');
+    });
+  };
+  if (open === 'async') setImmediate(() => stream.emit('open'));
+  return stream;
+}
+
+// 假 ffmpeg：把重封装“产物”写到命令最后一个参数（临时文件）后立即成功
+function fakeRemuxExecFile(content = 'REMUXED') {
+  return (file, args, options, cb) => {
+    fs.writeFileSync(args[args.length - 1], content);
+    cb(null);
+  };
+}
+
+test('录屏：写流 open 成功后才返回 true，open 前已登记（isRecording 为真）', async () => {
+  const target = path.join(temp, 'record-open.webm');
+  const fake = fakeRecordStream({ open: 'manual' });
+  const mock = load({ fs: { ...fs, createWriteStream: () => fake } });
+  const pending = mock.startRecord(target);
+  let started = false;
+  pending.then(() => { started = true; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(started, false, 'open 前不能报告已开始');
+  assert.equal(mock.isRecording(), true, 'open 阶段也算录制中，关闭窗口时要拦住');
+  fake.emit('open');
+  assert.equal(await pending, true);
+  assert.equal(started, true);
+  assert.equal(await mock.discardRecord(target), true);
+});
+
+test('录屏：目标目录无效时 recordStart 拒绝并清空登记，迟到分块不会新建流', async () => {
+  const mock = load();
+  const target = path.join(temp, 'record-no-such-dir', 'x.webm');
+  await assert.rejects(() => mock.startRecord(target), (err) => err.code === 'ENOENT');
+  assert.equal(mock.isRecording(), false);
+  await assert.rejects(() => mock.writeRecordChunk(target, Buffer.from('late')), /录制输出流不存在/);
+});
+
+test('录屏：open 尚未完成就丢弃，不留空文件且迟到的开始不会成功', async () => {
+  const mock = load();
+  const target = path.join(temp, 'record-pending-discard.webm');
+  const pending = mock.startRecord(target);
+  const discarded = mock.discardRecord(target);
+  assert.equal(typeof discarded.then, 'function', 'recordDiscard 必须返回可等待的 Promise');
+  await assert.rejects(() => pending, /录制输出流不存在/);
+  assert.equal(await discarded, true);
+  assert.equal(fs.existsSync(target), false, '丢弃后不能残留 open 时创建的空文件');
+  assert.equal(mock.isRecording(), false);
+});
+
+test('录屏：写盘报错后迟到分块、discard 与 finish 都安全', async () => {
+  const target = path.join(temp, 'record-write-error.webm');
+  const writeError = Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+  const fake = fakeRecordStream({ writeError });
+  const mock = load({ fs: { ...fs, createWriteStream: () => fake } });
+  assert.equal(await mock.startRecord(target), true);
+  await assert.rejects(() => mock.writeRecordChunk(target, Buffer.from('a')), /ENOSPC/);
+  // fd 关闭前保持登记：紧接着的 recordDiscard 才能等 'close' 再删文件（Windows EBUSY）
+  assert.equal(mock.isRecording(), true);
+  // 期间迟到的分块仍按原错误拒绝，不会重新建流截断文件
+  await assert.rejects(() => mock.writeRecordChunk(target, Buffer.from('b')), /ENOSPC/);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(mock.isRecording(), false);
+  await assert.rejects(() => mock.writeRecordChunk(target, Buffer.from('c')), /录制输出流不存在/);
+  assert.equal(await mock.discardRecord(target), true);
+  const res = await mock.finishRecord(target);
+  assert.equal(res.ok, false);
+});
+
+test('录屏收尾：error + end 先后到达也只收尾一次，不重封装损坏文件', async () => {
+  const target = path.join(temp, 'record-finish-race.webm');
+  fs.writeFileSync(target, 'ORIGINAL');
+  let remuxCalls = 0;
+  const fake = fakeRecordStream({ endError: new Error('EIO: i/o error') });
+  const mock = load({
+    fs: { ...fs, createWriteStream: () => fake },
+    execFile: (file, args, options, cb) => {
+      remuxCalls++;
+      fs.writeFileSync(args[args.length - 1], 'REMUXED');
+      cb(null);
+    },
+  });
+  assert.equal(await mock.startRecord(target), true);
+  const res = await mock.finishRecord(target);
+  assert.equal(res.ok, false);
+  assert.equal(remuxCalls, 0, '写流报错时不能进入重封装');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'ORIGINAL');
+});
+
+test('录屏收尾：end 先成功、error 迟到时只重封装一次', async () => {
+  const target = path.join(temp, 'record-finish-late-error.webm');
+  fs.writeFileSync(target, 'ORIGINAL');
+  let remuxCalls = 0;
+  const fake = fakeRecordStream({ endError: new Error('EIO: i/o error'), order: 'error-last' });
+  const mock = load({
+    fs: { ...fs, createWriteStream: () => fake },
+    execFile: (file, args, options, cb) => {
+      remuxCalls++;
+      fs.writeFileSync(args[args.length - 1], 'REMUXED');
+      cb(null);
+    },
+  });
+  assert.equal(await mock.startRecord(target), true);
+  const res = await mock.finishRecord(target);
+  assert.equal(res.ok, true);
+  assert.equal(remuxCalls, 1, 'error 与 end 都到达时只能重封装一次');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'REMUXED');
+  assert.equal(fs.existsSync(target.replace(/(\.webm)?$/i, '.ffgui-remux.webm')), false);
+});
+
+test('录屏重封装：产物完整时替换原文件并清理临时文件', async () => {
+  const target = path.join(temp, 'record-remux.webm');
+  fs.writeFileSync(target, 'ORIGINAL');
+  const mock = load({ execFile: fakeRemuxExecFile() });
+  assert.equal(await mock.remuxRecordInPlace(target), true);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'REMUXED');
+  assert.equal(fs.existsSync(target.replace(/(\.webm)?$/i, '.ffgui-remux.webm')), false);
+});
+
+test('录屏重封装：直接替换失败时退回备份流程并能成功换入', async () => {
+  const target = path.join(temp, 'record-remux-fallback.webm');
+  fs.writeFileSync(target, 'ORIGINAL');
+  const tmpPath = target.replace(/(\.webm)?$/i, '.ffgui-remux.webm');
+  let attempts = 0;
+  const mock = load({
+    fs: {
+      ...fs,
+      renameSync: (from, to) => {
+        // 第一次“临时产物 → 原文件”模拟被占用失败，逼出备份/恢复分支
+        if (to === target && from === tmpPath && attempts++ === 0) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        }
+        return fs.renameSync(from, to);
+      },
+    },
+    execFile: fakeRemuxExecFile(),
+  });
+  assert.equal(await mock.remuxRecordInPlace(target), true);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'REMUXED');
+  assert.equal(fs.existsSync(`${target}.ffgui-backup`), false);
+  assert.equal(fs.existsSync(tmpPath), false);
+});
+
+test('录屏重封装：替换失败时原文件仍在原位置，残留临时/备份都被清理', async () => {
+  const target = path.join(temp, 'record-remux-fail.webm');
+  fs.writeFileSync(target, 'ORIGINAL');
+  const tmpPath = target.replace(/(\.webm)?$/i, '.ffgui-remux.webm');
+  const mock = load({
+    fs: {
+      ...fs,
+      renameSync: (from, to) => {
+        // 模拟杀软/播放器占住目标文件：任何“换入原位置”都失败，备份仍可移动
+        if (to === target && from === tmpPath) {
+          throw Object.assign(new Error('EPERM: operation not permitted'), { code: 'EPERM' });
+        }
+        return fs.renameSync(from, to);
+      },
+    },
+    execFile: fakeRemuxExecFile(),
+  });
+  assert.equal(await mock.remuxRecordInPlace(target), false);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'ORIGINAL');
+  assert.equal(fs.existsSync(tmpPath), false);
+  assert.equal(fs.existsSync(`${target}.ffgui-backup`), false);
+});
+
+test('录屏重封装：存在残留备份时放弃替换，原文件与备份都不动', async () => {
+  const target = path.join(temp, 'record-remux-stale-backup.webm');
+  fs.writeFileSync(target, 'ORIGINAL');
+  fs.writeFileSync(`${target}.ffgui-backup`, 'OLD-ORIGINAL');
+  const mock = load({ execFile: fakeRemuxExecFile() });
+  assert.equal(await mock.remuxRecordInPlace(target), false);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'ORIGINAL');
+  assert.equal(fs.readFileSync(`${target}.ffgui-backup`, 'utf8'), 'OLD-ORIGINAL');
+  assert.equal(fs.existsSync(target.replace(/(\.webm)?$/i, '.ffgui-remux.webm')), false);
+});
+
+test('退出：窗口关闭与应用退出都走 taskgate.shutdown，不再固定 sleep 后强退', () => {
+  const src = fs.readFileSync(path.join(repo, 'index.js'), 'utf8');
+  assert.match(src, /taskgate\.shutdown\(\)/, 'close / before-quit 必须调用统一的 shutdown');
+  assert.ok(!/setTimeout\([\s\S]{0,80}win\.destroy/.test(src), '不能再固定延时后销毁窗口');
+  assert.match(src, /app\.on\('before-quit'/, '必须处理应用层退出');
+  assert.match(src, /quitting/, 'before-quit 必须有防重入标志');
+});
+
+test('录屏丢弃：close 未落地前 isRecording 仍为 true，Promise 等 close 后才 resolve', async () => {
+  const target = path.join(temp, 'record-discard-close-wait.webm');
+  fs.writeFileSync(target, 'PARTIAL');
+  let unlinkCalls = 0;
+  const fake = fakeRecordStream();
+  let fireClose = null;
+  fake.destroy = () => {
+    fake.destroyed = true;
+    fireClose = () => {
+      fake.closed = true;
+      fake.emit('close');
+    };
+  };
+  const mock = load({
+    fs: {
+      ...fs,
+      createWriteStream: () => fake,
+      unlinkSync: (file) => {
+        if (file === target) unlinkCalls++;
+        return fs.unlinkSync(file);
+      },
+    },
+  });
+  assert.equal(await mock.startRecord(target), true);
+  let settled = false;
+  const discarded = mock.discardRecord(target);
+  discarded.then(() => { settled = true; });
+  assert.equal(mock.isRecording(), true, 'close 落地前不能提前变空闲');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(settled, false, 'close 前 discard 的 Promise 不能 resolve');
+  assert.equal(fs.existsSync(target), true);
+  assert.ok(fireClose, 'discard 应已 destroy 写流并等待 close');
+  fireClose();
+  assert.equal(await discarded, true);
+  assert.equal(mock.isRecording(), false);
+  assert.equal(fs.existsSync(target), false);
+  assert.equal(unlinkCalls, 1);
+  // close 之后迟到的 error 不能再触发一次清理（无未捕获异常）
+  fake.emit('error', new Error('late error'));
+  assert.equal(unlinkCalls, 1);
+});
+
+test('录屏收尾：end/remux 期间保持 isRecording，重复 finish 共享结果，discard 不删正在保存的文件', async () => {
+  const target = path.join(temp, 'record-finish-lifecycle.webm');
+  fs.writeFileSync(target, 'ORIGINAL');
+  const fake = fakeRecordStream();
+  let endCb = null;
+  fake.end = (cb) => {
+    fake.writableEnded = true;
+    endCb = cb;
+  };
+  let releaseRemux = null;
+  const mock = load({
+    fs: { ...fs, createWriteStream: () => fake },
+    execFile: (file, args, options, cb) => {
+      releaseRemux = () => {
+        fs.writeFileSync(args[args.length - 1], 'REMUXED');
+        cb(null);
+      };
+    },
+  });
+  assert.equal(await mock.startRecord(target), true);
+
+  const first = mock.finishRecord(target);
+  const second = mock.finishRecord(target);
+  assert.equal(first, second, '重复 recordFinish 必须共享同一 Promise');
+  assert.equal(mock.isRecording(), true, 'end 未完成时仍算录制中');
+  await assert.rejects(() => mock.writeRecordChunk(target, Buffer.from('late')), /录制输出流不存在/);
+
+  endCb();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(mock.isRecording(), true, '重封装期间仍算录制中');
+  assert.ok(releaseRemux, 'end 回调后应进入重封装');
+  assert.equal(mock.discardRecord(target), first, 'finish 期间 discard 只能等保存完成');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'ORIGINAL');
+
+  const discardAll = mock.discardOpenRecords();
+  let discardSettled = false;
+  discardAll.then(() => { discardSettled = true; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(discardSettled, false, '保存未完成前 discardOpenRecords 不能返回');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'ORIGINAL', '不能删正在保存的文件');
+  assert.equal(mock.isRecording(), true);
+
+  releaseRemux();
+  const result = await first;
+  assert.equal(result.ok, true);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'REMUXED');
+  await discardAll;
+  assert.equal(mock.isRecording(), false, '保存完成后释放登记');
+  assert.equal(fs.existsSync(target), true, '退出清理不能删已保存的文件');
+});
+
+// ---------- 第 6 项：preload URL、抓帧可靠性、打包裁剪、单实例 ----------
+
+// 在 vm 中加载 preload，只桩掉 electron；pathToFileUrl 走内部同步 IPC，
+// 这里用主进程同一实现（api.fileUrlForPath）模拟返回值
+function loadPreload(sendSync = () => undefined) {
+  const exposed = {};
+  const ctx = {
+    require: (name) => name === 'electron'
+      ? {
+        contextBridge: { exposeInMainWorld: (key, api) => { exposed[key] = api; } },
+        ipcRenderer: { sendSync },
+        webUtils: {},
+      }
+      : require(name),
+    process,
+    console: quiet,
+    Buffer,
+  };
+  vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync(path.join(repo, 'preload/preload.js'), 'utf8'), ctx);
+  return exposed.ffgui;
+}
+
+test('preload：pathToFileUrl 经同步 IPC 用 Node pathToFileURL 编码空格、中文与 #/?/%', () => {
+  const calls = [];
+  const preload = loadPreload((channel, p) => {
+    if (channel !== 'ffgui:path-to-file-url') return undefined;
+    calls.push([channel, p]);
+    return api.fileUrlForPath(p);
+  });
+  assert.equal(typeof preload.pathToFileUrl, 'function');
+  if (process.platform === 'win32') {
+    // Windows：盘符归一为 /C:/，反斜杠转正斜杠，保留字符百分号编码
+    const drive = String.raw`C:\Users\陈 三\a#b?c%d.png`;
+    const expectedDrive = 'file:///C:/Users/%E9%99%88%20%E4%B8%89/a%23b%3Fc%25d.png';
+    assert.equal(api.fileUrlForPath(drive), expectedDrive);
+    assert.equal(preload.pathToFileUrl(drive), expectedDrive);
+    assert.deepEqual(calls[0], ['ffgui:path-to-file-url', drive]);
+
+    const spaces = String.raw`C:\Program Files\video #1.mp4`;
+    const expectedSpaces = 'file:///C:/Program%20Files/video%20%231.mp4';
+    assert.equal(api.fileUrlForPath(spaces), expectedSpaces);
+    assert.equal(preload.pathToFileUrl(spaces), expectedSpaces);
+  } else {
+    // POSIX：绝对路径直接映射，空格、中文与保留字符同样编码
+    const posix = '/Users/陈 三/a#b?c%d.png';
+    const expectedPosix = 'file:///Users/%E9%99%88%20%E4%B8%89/a%23b%3Fc%25d.png';
+    assert.equal(api.fileUrlForPath(posix), expectedPosix);
+    assert.equal(preload.pathToFileUrl(posix), expectedPosix);
+    assert.deepEqual(calls[0], ['ffgui:path-to-file-url', posix]);
+
+    const spaces = '/tmp/video #1.mp4';
+    const expectedSpaces = 'file:///tmp/video%20%231.mp4';
+    assert.equal(api.fileUrlForPath(spaces), expectedSpaces);
+    assert.equal(preload.pathToFileUrl(spaces), expectedSpaces);
+  }
+  // preload 不再自己拼接 file:///（#、? 会被当成 URL 语法）
+  const preloadSrc = fs.readFileSync(path.join(repo, 'preload/preload.js'), 'utf8');
+  assert.ok(!/['"]file:\/\/\/['"]\s*\+/.test(preloadSrc));
+  assert.match(preloadSrc, /sendSync\('ffgui:path-to-file-url'/, '必须委托主进程计算，沙箱 url 模块没有 pathToFileURL');
+});
+
+test('抓帧：失败保留旧 PNG 不报成功，成功后原子换入且不留临时文件', async () => {
+  const out = path.join(temp, 'capture-frame.png');
+  fs.writeFileSync(out, 'OLD-PNG');
+  const frameApi = load();
+  const tmpLeftovers = () => fs.readdirSync(temp).filter((f) => f.startsWith(`.${path.basename(out)}.ffgui-`));
+
+  let task = frameApi.beginFfmpegTask('抓帧测试');
+  const failed = await frameApi.captureFrameToFile(task, path.join(temp, 'missing.mp4'), 0, out);
+  frameApi.endFfmpegTask(task);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.cancelled, false);
+  assert.equal(fs.readFileSync(out, 'utf8'), 'OLD-PNG', '抓帧失败不能动用户已选定的旧文件');
+  assert.deepEqual(tmpLeftovers(), [], '失败后临时截图必须清理');
+
+  task = frameApi.beginFfmpegTask('抓帧测试');
+  const ok = await frameApi.captureFrameToFile(task, dual, 0.4, out);
+  frameApi.endFfmpegTask(task);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.output, out);
+  const png = fs.readFileSync(out);
+  assert.deepEqual([...png.subarray(0, 8)], [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], '成功产物必须是 PNG');
+  assert.deepEqual(tmpLeftovers(), [], '成功后临时文件已换入目标');
+});
+
+test('抓帧：取消会杀掉实际子进程，半成品不覆盖旧图', async () => {
+  const out = path.join(temp, 'capture-frame-cancel.png');
+  fs.writeFileSync(out, 'OLD-PNG');
+  const children = [];
+  const frameApi = load({
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {
+        child.killed = true;
+        setImmediate(() => child.emit('close', 1));
+      };
+      children.push(child);
+      return child;
+    },
+  });
+  const task = frameApi.beginFfmpegTask('抓帧取消测试');
+  const pending = frameApi.captureFrameToFile(task, dual, 0, out);
+  assert.equal(children.length, 1, '抓帧必须真的启动 ffmpeg 子进程');
+  assert.equal(frameApi.isTaskRunning(), true);
+  assert.equal(frameApi.cancelCurrentTask(), true);
+  const result = await pending;
+  frameApi.endFfmpegTask(task);
+  assert.equal(result.ok, false);
+  assert.equal(result.cancelled, true);
+  assert.equal(children[0].killed, true, '取消必须终结实际子进程');
+  assert.equal(fs.readFileSync(out, 'utf8'), 'OLD-PNG');
+});
+
+test('录屏转 MP4：输出已由 uniqueOutputPath 分配，执行参数使用 -n', () => {
+  const src = fs.readFileSync(path.join(repo, 'main/ffmpeg.js'), 'utf8');
+  const start = src.indexOf('async function runRecordRemux');
+  const body = src.slice(start, src.indexOf('// 抓帧到指定路径', start));
+  assert.ok(start >= 0 && body.length > 0);
+  assert.match(body, /\['-hide_banner', '-n', '-i'/, '重封装必须用 -n 防止分配后被新文件占位覆盖');
+  assert.ok(!/'-y'/.test(body), '重封装不应再无条件覆盖');
+});
+
+test('打包：运行时保留五种界面语言的 pak，Fuses 与 ignore 规则不动', () => {
+  const src = fs.readFileSync(path.join(repo, 'forge.config.js'), 'utf8');
+  const fnSrc = src.slice(src.indexOf('const RUNTIME_LOCALES'), src.indexOf('// 额外资源清单'));
+  const root = fs.mkdtempSync(path.join(temp, 'trim-runtime-'));
+  const buildPath = path.join(root, 'resources', 'app');
+  const localesDir = path.join(root, 'locales');
+  fs.mkdirSync(buildPath, { recursive: true });
+  fs.mkdirSync(localesDir, { recursive: true });
+  const paks = ['zh-CN', 'zh-TW', 'en-US', 'ja', 'ko', 'fr', 'de-CH', 'ru'];
+  for (const lng of paks) fs.writeFileSync(path.join(localesDir, `${lng}.pak`), lng);
+  fs.writeFileSync(path.join(localesDir, 'resources.pak'), 'resources');
+  for (const f of ['dxcompiler.dll', 'dxil.dll', 'LICENSES.chromium.html', 'keep-me.txt']) {
+    fs.writeFileSync(path.join(root, f), f);
+  }
+  const ctx = { fs, path, console: { log() {} }, module: { exports: {} } };
+  vm.createContext(ctx);
+  vm.runInContext(`${fnSrc}\nmodule.exports = trimRuntime;`, ctx);
+  ctx.module.exports(buildPath);
+
+  assert.deepEqual(fs.readdirSync(localesDir).sort(), [
+    'en-US.pak', 'ja.pak', 'ko.pak', 'zh-CN.pak', 'zh-TW.pak',
+  ]);
+  assert.equal(fs.existsSync(path.join(root, 'dxcompiler.dll')), false);
+  assert.equal(fs.existsSync(path.join(root, 'dxil.dll')), false);
+  assert.equal(fs.existsSync(path.join(root, 'LICENSES.chromium.html')), false);
+  assert.equal(fs.existsSync(path.join(root, 'keep-me.txt')), true, '无关文件不应被清理');
+
+  // 本轮明确不动 Fuses 与 asar ignore（防止以后顺手改坏安全配置/包体积）
+  assert.match(src, /new FusesPlugin\(/);
+  assert.match(src, /RunAsNode[\s\S]{0,5}:\s*false/);
+  assert.match(src, /\/\^\\\/bin\(\$\|\\\/\)\//);
+  assert.match(src, /\/\^\\\/tools\(\$\|\\\/\)\//);
+});
+
+test('单实例：第二个实例退出，激活时恢复并聚焦已有窗口', () => {
+  const src = fs.readFileSync(path.join(repo, 'index.js'), 'utf8');
+  assert.match(src, /app\.requestSingleInstanceLock\(\)/);
+  assert.match(src, /if \(!hasSingleInstanceLock\) \{\s*app\.quit\(\);/, '拿不到锁的第二实例必须退出');
+  assert.match(src, /app\.on\('second-instance'/, '必须处理第二实例激活');
+  assert.match(src, /\.isMinimized\(\)\) win\.restore\(\)[\s\S]{0,120}win\.show\(\)[\s\S]{0,80}win\.focus\(\)/);
+  assert.match(src, /app\.on\('activate'/, 'macOS activate 逻辑必须保留');
+  assert.match(src, /app\.on\('before-quit'/, '退出清理逻辑必须保留');
 });

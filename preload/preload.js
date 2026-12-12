@@ -128,13 +128,10 @@ contextBridge.exposeInMainWorld('ffgui', {
   getDesktopSources: () => ipcRenderer.invoke('ffgui:getDesktopSources'),
   // 选定来源后登记 id，随后调 getDisplayMedia 即被授予该来源
   prepareDesktopSource: (id) => ipcRenderer.invoke('ffgui:prepareDesktopSource', id),
-  // 本地路径转 file:// URL（<video> 播放本地文件用）
-  pathToFileUrl: (p) => {
-    // Windows 路径：C:\path\to\file -> file:///C:/path/to/file
-    // macOS/Linux 路径：/path/to/file -> file:///path/to/file
-    const normalized = p.replace(/\\/g, '/');
-    return 'file:///' + normalized;
-  },
+  // 本地路径转 file:// URL（<video> 播放本地文件用）。沙箱化 preload 的 url
+  // 模块没有 pathToFileURL，改由主进程计算并经同步 IPC 返回（API 仍是同步的），
+  // 盘符、空格与 #/?% 等保留字符由 Node 统一做百分号编码
+  pathToFileUrl: (p) => ipcRenderer.sendSync('ffgui:path-to-file-url', p),
 
   // 主题（跟随系统/浅色/深色）：持久化与全局生效在主进程，切换后所有页面自动换肤
   getTheme: () => ipcRenderer.invoke('ffgui:theme-get'),

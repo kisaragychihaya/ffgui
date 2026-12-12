@@ -10,7 +10,9 @@ index.js            主进程入口：BrowserWindow 1080x720（contextIsolation:
                     main/disc.registerDiscIpc()、main/theme（initTheme + registerThemeIpc）、
                     main/updater.init()；开发模式自动开 DevTools，打包后拦截
                     devtools-opened 强制关闭；窗口 close 在有任务执行时弹二次确认
-                    （见「窗口关闭拦截」）
+                    （见「窗口关闭拦截」）。启动时申请 requestSingleInstanceLock：
+                    第二个实例直接退出（避免多份进程同时写 preview 缓存、config、updates
+                    与录制文件），已有实例收到 second-instance 后恢复最小化窗口并 show/focus
 main/updater.js     应用自动更新（仅 win32 + app.isPackaged，其他平台 init 直接 no-op）：
                     GitHub Release 检查（4 小时自动检查限频，last-check.json 持久化）、
                     delta 适用性判定（manifest 契约见下节）、断点续传下载（.partial +
@@ -24,11 +26,13 @@ main/updater.js     应用自动更新（仅 win32 + app.isPackaged，其他平�
                     并报 FFGUI_UPDATE_CHAIN。
                     IPC ffgui:updater-check / updater-state / updater-apply，事件通道
                     ffgui:updater-event；启动清理 userData/updates/ 下旧的安装包与半成品
-main/taskgate.js    窗口关闭拦截的任务聚合层：isBusy() 汇总 ffmpeg 任务 / 录屏写盘 / 光盘 /
-                    CD / 配音是否在跑，cancelAll() 依次取消并丢弃半成品；单向依赖各任务
-                    模块，各任务模块不得 require 本模块（防循环）
-main/ffmpeg.js      主进程核心（新增导出 runFfmpegTask / buildOutputPath / resetCancel /
-                    isCancelled，供图片互转复用 spawn 进度解析、输出命名与取消标记），见下节
+main/taskgate.js    窗口关闭/应用退出的任务聚合层：isBusy() 汇总 ffmpeg 任务 / 录屏写盘 /
+                    光盘 / CD / 配音是否在跑（dub 用 isBusy() 覆盖配音任务与模型下载），
+                    shutdown() 取消后轮询等待空闲（3s 超时兜底）：cancelAll() 依次取消并
+                    丢弃半成品；单向依赖各任务模块，各任务模块不得 require 本模块（防循环）
+main/ffmpeg.js      主进程核心（导出 runFfmpegTask / buildOutputPath / beginFfmpegTask /
+                    endFfmpegTask / resetCancel / isCancelled，供图片互转复用 spawn 进度解析、
+                    输出命名与任务槽位），见下节
 main/imgconv.js     图片格式互转（WebP/JPG/PNG/ICO/BMP/GIF/TIF/TGA，动图取首帧）：逐文件
                     复用 ffmpeg 的任务执行器，注册 ffgui:pickImageFiles / ffgui:imgconv /
                     ffgui:imgconv-cancel，事件通道 ffgui:imgconv-event；buildImageArgs 按格式
@@ -102,7 +106,13 @@ main/dub.js         字幕配音（dub）：spawn 本地 TTS 引擎 tts-server�
                     1MB），取消/失败保留 .ffgui-partial 与 .aria2 控制文件；
                     一次下载内不切换实现；引擎缺失或
                     启动失败要给可读提示，不能静默产出无人声的结果；取消需 kill 引擎子进程并
-                    清理临时音频与半成品。
+                    清理临时音频与半成品。单任务槽位在 validateDubJob 之后、任何 await 之前
+                    占用：预检（视频探测/字幕解析）也算运行中，第二个 start 立刻报
+                    FFGUI_DUB_BUSY，taskgate 不会误判空闲；模型下载另由 downloadState 记录，
+                    dub.isBusy() = activeJob || downloadState，下载中同样算忙，退出时
+                    cancelActive 会同时取消活动配音与下载（aria2 .partial 保留续传）；
+                    探测子进程挂在任务 control.child 上随 cancel 一起 kill，预检期取消不再
+                    启动引擎/合成，收尾统一在 finally 按任务对象身份释放槽位。
                     混流（buildDubMuxArgs）有两种输出结构。默认（job.mix = false）用 -map 0
                     保留源全部流、把配音拼成额外一条音轨，同时用 -disposition 把 default
                     让给配音轨（源音轨的 default 一律摘掉）：播放器按 default disposition
@@ -141,7 +151,9 @@ preload/preload.js  contextBridge 暴露 window.ffgui：platform、versions、ge
                     cancelImgConvert、onImgConvertEvent、probeMedia、merge、pickSubtitle、
                     probeSubtitle、clip、makePreview、captureFrame、recordPickOutput、
                     recordStart、recordWriteChunk、recordFinish、recordDiscard、recordRemux、
-                    getDesktopSources、prepareDesktopSource、pathToFileUrl、getTheme、setTheme、
+                    getDesktopSources、prepareDesktopSource、pathToFileUrl（沙箱 preload
+                    没有 Node pathToFileURL，经同步 IPC ffgui:path-to-file-url 由主进程计算，
+                    正确编码空格、中文与 #/?/%）、getTheme、setTheme、
                     onThemeChanged、i18n（同步取回的词典快照）、setLanguage、onLanguageChanged、
                     discPickSource、discPickKeydb、discListDrives、discProbe、
                     discStart、discCancel、onDiscEvent、cdListDrives、cdProbe、cdLookup、
@@ -299,17 +311,29 @@ _cdp_debug.js       开发调试脚本（CDP 连渲染进程观察 video 加载�
 - `index.js` 的 `createWindow()` 给唯一窗口挂 `close` 拦截：`forceClose` 已置位或
   `taskgate.isBusy()` 为 false（空闲）时直接放行；有任务时 `e.preventDefault()`，用
   `dialog.showMessageBoxSync` 弹二次确认（默认按钮与 cancelId 都是「继续任务」）
-- 用户选「取消任务并退出」后：`forceClose = true` → `taskgate.cancelAll()` →
-  500ms 后 `win.destroy()`。清理窗口等待取消落地（ffmpeg close 回调删半成品）；
+- 用户选「取消任务并退出」后：`closing = true` → `taskgate.shutdown()`；shutdown 完成
+  （或超时）后置 `forceClose = true` 再 `win.destroy()`。等待期间再次 close 一律拦截；
   用 `destroy()` 而非 `close()` 是为了绕过渲染层各页的 `beforeunload` 拦截
 - `cancelAll()` 依次：`ffmpeg.cancelCurrentTask()`（转码/合并/截取/预览/录屏转 MP4）、
-  `ffmpeg.discardOpenRecords()`（销毁录制写流并删半成品 webm）、`disc.cancelActive()`、
-  `cdrip.cancelActive()`、`dub.cancelActive()`；各模块只转调自己的 `cancel`，不重写取消逻辑
-- `isBusy()` 五路来源：`ffmpeg.isTaskRunning()`（`currentChild`）、
-  `ffmpeg.isRecording()`（`recordStreams`）、以及 disc / cdrip / dub service 的
-  `isRunning()`（其闭包里的 `activeJob`，由 `registerXxxIpc` 登记实例）
-- `app.on('before-quit')` 置 `forceClose = true`：`app.quit()` / Cmd+Q / 系统会话结束
-  等应用层退出不弹确认，保持原有行为
+  `ffmpeg.discardOpenRecords()`（销毁录制写流并删半成品 webm；正在 finish 的录制只等保存
+  完成、不删除）、`disc.cancelActive()`、`cdrip.cancelActive()`、`dub.cancelActive()`；各模块
+  只转调自己的 `cancel`，不重写取消逻辑。cancelAll 本身不 await，但 discard 的登记项保留到
+  close+unlink 完成、finish 保留到 remux 完成，`waitIdle()` 轮询 `isBusy()` 自然能等到落地
+- `shutdown(options)`：唯一的退出入口。先 `cancelAll()` 一次，再 `waitIdle()` 轮询
+  `isBusy()` 直到变 false 或超时（默认 `SHUTDOWN_TIMEOUT_MS = 3000`，轮询 50ms）——
+  取代原来的固定 500ms sleep，取消清理真正落地就立即退出，卡死任务最多拖 3s 也必须放行。
+  并发调用共享同一个 Promise（模块级 `shutdownPromise`，完成后复位），close 与 before-quit
+  重入不会重复取消或各等各的；`isBusy()` 查询抛错按空闲处理，退出流程不被查询异常卡住
+- `isBusy()` 五路来源：`ffmpeg.isTaskRunning()`（模块内唯一活动任务对象，从入口校验/
+  探测阶段起即为 true）、`ffmpeg.isRecording()`（`recordStreams`，含 open 尚未完成的流）、
+  以及 disc / cdrip / dub service 的 `isRunning()`（其闭包里的 `activeJob`，由
+  `registerXxxIpc` 登记实例；dub 的槽位同样从预检/探测阶段起占用）。dub 单独用
+  `isBusy()` 统计 `activeJob || downloadState`：模型下载期间 taskgate 也视为忙碌，
+  `dub.cancelActive()` 同时取消配音任务与下载（aria2 的 .partial / 控制文件保留供续传）
+- `app.on('before-quit')`：空闲时直接置 `forceClose` 放行（不弹确认）；有任务时
+  `e.preventDefault()` 并走 `taskgate.shutdown()`，收尾完成后置 `forceClose` 再 `app.quit()`。
+  `quitting` 标志防重入：等待期间再次 before-quit 只拦截不重复取消，收尾完成后的
+  二次 before-quit 因 `forceClose` 已置位而放行，最终一定能退出
 - 单向依赖：`taskgate` require 各任务模块，各任务模块不得 require `taskgate`；
   不加 IPC、不改 preload，渲染层无感
 
@@ -321,18 +345,33 @@ _cdp_debug.js       开发调试脚本（CDP 连渲染进程观察 video 加载�
   Linux 直接用系统 PATH
 - **能力探测**：运行 `ffmpeg -version / -hwaccels / -encoders / -formats`，缓存到
   `userData/ffmpeg-caps.json`（`CACHE_VERSION = 4`，解析逻辑变更须递增使旧缓存失效；ffmpeg
-  版本字符串变化也会重新探测）。硬件编码器实测：对 `*_nvenc / _qsv / _amf / _mf / _vaapi /
-  _vulkan` 等各试编码 1 帧（256x256，过小会触发最小分辨率限制造成误判）到 null 设备，失败者
-  标 `broken: true`，转码页下拉框剔除；首页按钮可删缓存重探
+  版本字符串变化也会重新探测）。同代并发调用共用同一个 in-flight Promise，不再重复跑四条
+  查询与全部试编码；`clearCapsCache` 递增代际令牌：清理前发起的探测仍把结果返回给原调用者，
+  但不写回缓存（下一次调用重新探测）。缓存写入走「临时文件 + `renameSync`」，失败删除临时
+  文件且只记日志（不影响调用方，也不占 ffmpeg 任务槽位 `activeTask`）。硬件编码器实测：对
+  `*_nvenc / _qsv / _amf / _mf / _vaapi / _vulkan` 等各试编码 1 帧（256x256，过小会触发最小
+  分辨率限制造成误判）到 null 设备，失败者标 `broken: true`，转码页下拉框剔除；试编码按
+  `HW_TEST_CONCURRENCY = 2` 有界并发（全开会互抢 GPU/CPU，慢到触发 15s 超时把可用编码器
+  误判为 broken）；首页按钮可删缓存重探
+- **任务槽位（全生命周期互斥）**：模块内只保留一个 `activeTask`
+  `{ id, name, cancelled, child, phase }`。所有生产入口（convert / merge / clip / preview /
+  recordRemux / captureFrame / `runSingleFileConversion` / imgconv 批量）在参数校验与探测
+  之前调用 `beginFfmpegTask()` 占位，`finally` 调 `endFfmpegTask(task)` 释放；已有任务时
+  入口返回 `busy: true` 并向对应事件频道发 `main.err.taskBusy`（不排队）。取消标记和子进程
+  句柄挂在任务对象上，close/error 仅当 `task.child === child` 时清理自己，旧任务迟到的
+  回调不会清空新任务；`isTaskRunning()` 从入口起即为 true，探测阶段取消会在 spawn 前被
+  `task.cancelled` 拦截
 - **runFfmpegTask**：spawn ffmpeg，参数含 `-nostats -progress pipe:1`，解析 stdout 的
   key=value 进度块，经 `'ffgui:convert-event'` 推送 file-start / progress / file-done /
   file-warning / file-error；转码、合并、截取、预览、录屏转 MP4 共用。取消经
-  `ffgui:cancelConvert` → `cancelCurrentTask` 置位并 kill 子进程，close 回调里删除本次新产生
-  的半成品 output（任务启动前已存在的文件不删）
-- **新导出**：`runFfmpegTask`、`buildOutputPath`、`resetCancel`、`isCancelled` 供
-  `main/imgconv.js` 复用 spawn/进度解析、输出避让与共享取消标记；图片任务走独立的
-  `ffgui:imgconv-event` 事件频道，取消仍调 `cancelCurrentTask`
-- **任务状态访问器**：`isTaskRunning()`（`currentChild` 非空）、`isRecording()`
+  `ffgui:cancelConvert` → `cancelCurrentTask` 只作用于当前任务：置位并 kill 其子进程，
+  close 回调里删除本次新产生的半成品 output（任务启动前已存在的文件不删）。入口传入
+  `task` 时复用同一任务；未传时自动占用单次任务槽位，兼容直接调用方
+- **批量复用导出**：`runFfmpegTask`、`buildOutputPath`、`beginFfmpegTask`、`endFfmpegTask`、
+  `resetCancel`、`isCancelled` 供 `main/imgconv.js` 复用 spawn/进度解析、输出避让与任务
+  槽位；图片批量从入口整批持锁并把同一 `task` 传给每个文件（避免逐文件抢锁或被他任务
+  插入），事件走独立的 `ffgui:imgconv-event` 频道，取消仍调 `cancelCurrentTask`
+- **任务状态访问器**：`isTaskRunning()`（`activeTask` 非空，含探测阶段）、`isRecording()`
   （`recordStreams` 非空）、`discardOpenRecords()`（销毁全部录制写流并删除半成品 webm）
   供 `main/taskgate.js` 在关闭窗口时查询与清理；`ffgui:recordDiscard` 的单文件清理复用
   内部 `discardRecord`
@@ -380,7 +419,9 @@ _cdp_debug.js       开发调试脚本（CDP 连渲染进程观察 video 加载�
   输入尺寸），HDR→SDR 色调映射（zscale 线性光 → tonemap=hable → bt709）作用于裁剪后的画面，
   scale 追加在链尾
 - **合并任务**：`probeFile` 用 `ffmpeg -i` 的 stderr 探测流信息（时长/有无音视频流/分辨率，
-  attached pic 封面不算视频流）；混合队列用 concat filter 重编码拼接，纯音频段生成等长黑屏
+  attached pic 封面不算视频流）；`runMerge` 与 `ffgui:probeMedia` 都经 `mapWithConcurrency`
+  按 `PROBE_CONCURRENCY = 4` 有界并发探测（结果顺序与输入一致，不改 ffmpeg 单任务槽位）；
+  混合队列用 concat filter 重编码拼接，纯音频段生成等长黑屏
   （color 源）、无音轨视频段生成静音（anullsrc）；纯音频队列 concat v=0 只拼音频；输出
   `merged_<时间戳>.<格式>`（`buildMergeOutputPath`）；可选字幕（`job.subtitle = { path, mode }`）：
   burn 硬字幕在 concat 后经 subtitles 滤镜烧录（转义见 `escapeSubtitleFilterPath`：正斜杠 +
@@ -396,7 +437,9 @@ _cdp_debug.js       开发调试脚本（CDP 连渲染进程观察 video 加载�
   + aac 96k；纯音频 aac 128k）到 `userData/preview-cache/`（单槽位，生成前删旧），副本与原片
   时间轴 1:1 对齐；截取页的截取与抓帧、裁剪页的最终转换始终作用于原文件
 - **抓帧截图**（`ffgui:captureFrame`）：弹保存对话框后 `ffmpeg -ss <t> -i <原文件> -frames:v 1`
-  输出 PNG（原分辨率）
+  输出 PNG（原分辨率）。走统一 `activeTask` / `runFfmpegTask`（带 `-progress pipe:1`），
+  先写同目录临时 PNG，成功后才 rename 覆盖用户选定文件；ffmpeg 失败/取消时只删临时文件，
+  旧 PNG 保持原样且 handler 抛错，不会仅凭 `existsSync` 误报成功
 - **录屏采集授权**（`registerDisplayMediaHandler`，注册在 defaultSession）：Electron 的
   `useSystemPicker` 仅 macOS 15+ 有效，Windows/Linux 必须由 handler 授予 desktopCapturer 来源。
   渲染进程在来源弹窗选定后先经 `ffgui:prepareDesktopSource` 登记来源 id，紧接着调用
@@ -405,21 +448,40 @@ _cdp_debug.js       开发调试脚本（CDP 连渲染进程观察 video 加载�
   渲染层开始录制时校验「勾了系统声音但流里没有音轨」并拦截，勾选发生在选择来源之后会自动按
   已登记的 sourceId 静默重新采集，来源失效才重开弹窗）
 - **录屏写盘**：MediaRecorder 按 1s 分块经 `ffgui:recordWriteChunk` 流式追加到主进程
-  `fs.WriteStream`（recordStreams 按路径存流，write 等回调实现背压）；`recordStart` 在开始录制
-  时显式建流（同路径在录则报错），`writeChunk` 绝不事后新建（'w' 会截断已完成的文件），停止后
-  迟到的分块被拒绝；渲染层另有 starting/stopping/acceptChunks 防重入与分块接收窗口，杜绝并发/
-  迟到写入截断文件；`recordPickOutput` 弹保存对话框（默认 视频/record_<时间戳>.webm）；
-  `recordFinish` 关流后自动重封装补全索引再返回大小（MediaRecorder 产物是直播式
-  WebM，无 Cues 快进索引与有效时长；`remuxRecordInPlace` 用 `ffmpeg -c copy` 重写容器
-  替换原文件，失败只记日志保留原始文件，不影响保存结果）；`recordDiscard` 删半成品；
-  `recordRemux` 把 WebM 转 MP4
-  （`-c:v copy` 无损 + Opus 转 AAC，无音轨传 `-an`，复用 runFfmpegTask 进度事件）；
+  `fs.WriteStream`（recordStreams 按路径存 `{ stream, everOpened, error, discarded,
+  finishing, cleanup, finishPromise }`，write 等回调实现背压）；`recordStart` 在开始录制时
+  显式建流（同路径在录则报错），**从创建起就挂 'error'**，只有 'open' 成功才返回 true——目录
+  无效/无权限/磁盘错误在 open 阶段 reject 并移出登记表，不会留下无人监听的 error 变成未捕获
+  异常；`writeChunk` 绝不事后新建（'w' 会截断已完成的文件），流已结束/已销毁/写失败/已进入
+  finishing 的迟到分块一律拒绝
+- **录屏丢弃 / 收尾的登记生命周期**：`recordDiscard` 与 `discardOpenRecords` 都返回可等待的
+  Promise，并且**登记项一直保留到写流 'close' 且文件 unlink 完成**才移出 map——因此
+  `isRecording()` / `taskgate.isBusy()` 在清理真正落地前始终为 true，`shutdown` 轮询不会提前
+  退出（即使调用方不 await 这些 Promise 也成立）。重复 discard 共享同一 Promise，close 与迟到
+  error 用 `cleaned` 标志保证只清理一次；`recordFinish` 同样在整个 end + remux 期间保留登记，
+  `isRecording()` 始终为 true，重复 `recordFinish` 返回同一个 `finishPromise`；正在 finish 的
+  条目不会被 discard 当半成品删除（discard 只等它完成），退出清理也不会 unlink 正在保存的
+  文件。open 尚未完成时 discard 先 destroy、等 'close' 再删，不会留下空文件
+- 渲染层另有 starting/stopping/acceptChunks 防重入与分块接收窗口，杜绝并发/迟到写入截断文件；
+  `recordPickOutput` 弹保存对话框（默认 视频/record_<时间戳>.webm）
+- **录制收尾重封装**：MediaRecorder 产物是直播式 WebM，无 Cues 快进索引与有效时长；
+  `remuxRecordInPlace` 用 `ffmpeg -c copy` 重写容器到 `<名>.ffgui-remux.webm`（产物非空才算
+  成功）。替换原文件走 `replaceRecordFile`：先直接 rename（POSIX 原子替换；Windows 上 libuv
+  的 `MOVEFILE_REPLACE_EXISTING` 也可覆盖），失败才退回「原文件 → `.ffgui-backup` → 临时产物
+  → 原位置」，换入失败把备份 rename 回原位置；恢复也失败时保留备份与临时产物并记日志。
+  若已经存在残留 `.ffgui-backup`（上次恢复失败、可能是唯一原文件），直接放弃替换、原文件与
+  备份都不动。任何失败都不丢原文件、只记日志，不影响保存结果。`recordRemux` 把 WebM 转 MP4
+  （`-c:v copy` 无损 + Opus 转 AAC，无音轨传 `-an`，复用 runFfmpegTask 进度事件；输出已由
+  `buildOutputPath` / `uniqueOutputPath` 唯一分配，执行时传 `-n` 防止分配后新出现的文件被覆盖）；
   `getDesktopSources` 枚举屏幕/窗口来源（含缩略图 data URL）
 - **IPC handler**：`ffgui:getCapabilities / clearCapsCache / pickMediaFiles / pickDirectory /
   convert / cancelConvert / probeMedia / merge / pickSubtitle / probeSubtitle / clip /
   makePreview / captureFrame / recordPickOutput / recordStart / recordWriteChunk /
   recordFinish / recordDiscard / recordRemux / getDesktopSources / prepareDesktopSource`
   （合并、截取、预览、录屏转 MP4 的进度与取消均复用 convert 的事件与 IPC）
+- **路径转 URL**：`ffgui:path-to-file-url` 用 `ipcMain.on` + `event.returnValue` 处理同步 IPC，
+  由主进程 `url.pathToFileURL` 编码（沙箱 preload 的 url 模块只有旧版 API），供
+  `window.ffgui.pathToFileUrl` 同步调用
 - **图片互转 IPC handler**（`main/imgconv.js`）：`ffgui:pickImageFiles`（图片多选对话框）/
   `ffgui:imgconv`（批量转换）/ `ffgui:imgconv-cancel`（复用 `cancelCurrentTask`）；
   事件通道 `ffgui:imgconv-event`，preload 对应 pickImageFiles / imgConvert /
@@ -442,11 +504,17 @@ _cdp_debug.js       开发调试脚本（CDP 连渲染进程观察 video 加载�
   合法，且 `files` 中每条 `method=xdelta3` 的 `sourceSha256` 等于安装目录对应文件的实际
   sha256；任一不满足改下 `fullSetup` 全量包。安装目录取 `path.dirname(app.getPath('exe'))`
   （NSIS 每用户安装目录，等价于卸载注册表 `InstallLocation`）；清单路径必须是安装目录内的
-  相对路径（拒绝绝对路径与 `..`）
+  相对路径（拒绝绝对路径与 `..`）。全量包先按 `FFGui-<version>-<arch>-Setup.exe` 精确匹配，
+  命名有出入时用 `FFGui-*-Setup.exe` 兜底——兜底同样要求文件名带目标架构后缀
+  （`-<arch>-Setup.exe`），避免 x64 机器下载到 arm64 安装包
 - 下载：目标文件名沿用资产名，先写 `<target>.partial`；存在 `.partial` 时带 `Range` 续传，
   服务端不返回 206 或起点不一致则从头下载；进度按已接收字节 / Content-Length 推送；增量包
   用 `packageSha256` 校验，失败删除重下一次，再失败报 `FFGUI_UPDATE_VERIFY`（全量包无哈希可
-  校验时跳过）。下载失败保留 `.partial` 供本次会话内再次检查时续传
+  校验时跳过）。下载失败保留 `.partial` 供本次会话内再次检查时续传。响应体有 60s 空闲看门狗
+  （`DOWNLOAD_TIMEOUT_MS`，每收到数据重置，只限「多久没数据」不限总时长）：`openStream` 的
+  请求超时只覆盖响应头之前，响应头到达后连接挂起（代理/中间层静默丢包）由看门狗中止；失败
+  只处理一次（超时、流错误、pipeline 回调互斥），`downloadFailed` 清 `activeDownload` 并推
+  `FFGUI_UPDATE_NETWORK`，后续检查可重新下载/续传
 - 状态：`checking / available / downloading / downloaded / applying / error / none`，经
   `ffgui:updater-event` 广播所有窗口，payload 字段为 `state` 与可选的 `version` / `apply`
   (`delta|full`) / `progress` (0..1) / `error`（`FFGUI_UPDATE_NETWORK|VERIFY|BUSY|SPAWN`）

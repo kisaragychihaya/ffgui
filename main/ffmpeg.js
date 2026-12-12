@@ -2,6 +2,7 @@ const { app, ipcMain, dialog, desktopCapturer, session } = require('electron');
 const { spawn, execFile, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');
 // 主进程文案（报错 / 警告 / 文件对话框标题）由 locales/<lng>.json 提供
 const { t } = require('./i18n');
 
@@ -57,6 +58,25 @@ function runFfmpeg(args) {
       resolve({ stdout, stderr });
     });
   });
+}
+
+// 有界并发 map：同时最多跑 limit 个任务，结果顺序与入参一致。
+// 用于一次要开多个 ffmpeg 子进程的场景（硬件编码器试编码、批量媒体探测）：
+// 不限并发会在一次选很多文件时瞬间拉起大量进程抢 CPU/GPU，探测反而更慢。
+async function mapWithConcurrency(items, limit, fn) {
+  const list = Array.isArray(items) ? items : [];
+  const width = Math.max(1, Math.min(Number(limit) || 1, list.length));
+  const results = new Array(list.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const index = cursor;
+      cursor += 1;
+      results[index] = await fn(list[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: width }, () => worker()));
+  return results;
 }
 
 // ---------- 能力解析 ----------
@@ -117,6 +137,10 @@ function parseMuxers(output) {
 
 // 硬件相关编码器的命名后缀（nvenc/qsv/amf/mf/vaapi/vulkan/d3dxx/videotoolbox 等）
 const HW_ENCODER_PATTERN = /_(nvenc|qsv|amf|mf|vaapi|vulkan|d3d11va|d3d12va|videotoolbox)$/;
+// 试编码与媒体探测的并发上限：试编码太多会互相抢 GPU/CPU，慢到触发 15s 超时，
+// 把本可用的编码器误判为 broken；媒体探测按 4 路并发，兼顾大文件与进程数。
+const HW_TEST_CONCURRENCY = 2;
+const PROBE_CONCURRENCY = 4;
 
 // -encoders 列表只说明构建时编译了该编码器，不代表当前硬件/驱动能跑。
 // 对每个硬件编码器试编码 1 帧到 null 设备，实测是否可用。
@@ -151,11 +175,13 @@ async function detectCapabilities() {
 
   const encoders = parseEncoders(encRes.stdout);
 
-  // 实测硬件编码器（并行试编码，仅在首次探测时执行一次）
+  // 实测硬件编码器（有界并发，仅在首次探测时执行一次）
   const hwNames = encoders.video.map((e) => e.name).filter((n) => HW_ENCODER_PATTERN.test(n));
   console.log(`[ffgui] 首次探测：正在试编码检测 ${hwNames.length} 个硬件编码器…`);
   const t0 = Date.now();
-  const results = await Promise.all(hwNames.map(async (name) => [name, await testEncoder(name)]));
+  const results = await mapWithConcurrency(
+    hwNames, HW_TEST_CONCURRENCY, async (name) => [name, await testEncoder(name)],
+  );
   const broken = results.filter(([, ok]) => !ok).map(([name]) => name);
   for (const e of encoders.video) {
     if (broken.includes(e.name)) e.broken = true;
@@ -179,8 +205,37 @@ async function detectCapabilities() {
 // 缓存结构版本：解析逻辑变化时递增，使旧缓存自动失效
 const CACHE_VERSION = 4;
 
-// 首次启动生成缓存；之后版本一致则直接读缓存
-async function getCapabilities() {
+// 能力探测的并发与代际控制：
+// - capsInflight 记住当前代正在进行的探测，并发调用共用同一个 Promise，不再重复跑
+//   -version / -hwaccels / -encoders / -formats 与全部硬件试编码；
+// - capsGeneration 由 clearCapsCache 递增。清理之前发起的探测仍会把结果交给原调用者，
+//   但不允许写回缓存——否则下一次调用会读到本应作废的能力。
+let capsInflight = null;
+let capsGeneration = 0;
+
+// 缓存写入走「临时文件 + rename」：中途失败不会留下半截 JSON 被下次读成坏缓存；
+// 失败时删掉临时文件。写缓存出错只记日志，绝不影响调用方（转换/合并照常进行），
+// 也不占用 ffmpeg 任务槽位（activeTask 只由真正的转码/探测任务入口持有）。
+function writeCapsCache(cachePath, caps, generation) {
+  if (generation !== capsGeneration) {
+    console.log('[ffgui] 能力缓存已被清理，丢弃本次探测结果，不写回缓存');
+    return;
+  }
+  const tmpPath = `${cachePath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(caps, null, 2), 'utf8');
+    fs.renameSync(tmpPath, cachePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // 临时文件清理失败不影响本次结果
+    }
+    console.log(`[ffgui] 写入能力缓存失败: ${err.message}`);
+  }
+}
+
+async function loadCapabilities(generation) {
   const cachePath = getCachePath();
   let cached = null;
   try {
@@ -201,8 +256,37 @@ async function getCapabilities() {
 
   const caps = await detectCapabilities();
   caps.cacheVersion = CACHE_VERSION;
-  fs.writeFileSync(cachePath, JSON.stringify(caps, null, 2), 'utf8');
+  writeCapsCache(cachePath, caps, generation);
   return caps;
+}
+
+// 首次启动生成缓存；之后版本一致则直接读缓存。同代并发调用共用一次探测。
+function getCapabilities() {
+  if (capsInflight && capsInflight.generation === capsGeneration) return capsInflight.promise;
+  const generation = capsGeneration;
+  const promise = loadCapabilities(generation);
+  const entry = { generation, promise };
+  capsInflight = entry;
+  const settle = () => {
+    if (capsInflight === entry) capsInflight = null;
+  };
+  // 成功/失败都注销登记项；失败仍由调用方处理，原 Promise 的错误不被吞掉
+  promise.then(settle, settle);
+  return promise;
+}
+
+// 删除能力缓存并作废进行中的探测（结果可返回给原调用者，但不写回），下次调用重新探测
+function clearCapsCache() {
+  capsGeneration += 1;
+  capsInflight = null;
+  try {
+    fs.unlinkSync(getCachePath());
+    console.log('[ffgui] 已清除 ffmpeg 能力缓存');
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    // 缓存本就不存在，视为已清除
+  }
+  return true;
 }
 
 // ---------- 转换任务 ----------
@@ -232,8 +316,33 @@ const HW_QUALITY_ARGS = {
 };
 const HW_QUALITY_PATTERN = /_(nvenc|qsv|amf)$/;
 
-let currentChild = null;
-let cancelled = false;
+// 同一时刻只允许一个 ffmpeg 任务。任务对象持有本次的子进程句柄、取消标记与阶段，
+// 不再使用模块级 currentChild/cancelled：并发入口在 acquire 处被拒，迟到的
+// close/error 只能清理自己的任务对象，不会误清新任务的状态。
+// 阶段：init（参数校验/探测/能力查询）→ run（子进程运行）→ done。
+let activeTask = null;
+let taskSerial = 0;
+
+// 从任务入口（含探测阶段）开始占用全局槽位；已有任务时返回 null。
+function beginFfmpegTask(name) {
+  if (activeTask) return null;
+  activeTask = {
+    id: ++taskSerial,
+    name: name || 'ffmpeg',
+    cancelled: false,
+    child: null,
+    phase: 'init',
+  };
+  return activeTask;
+}
+
+// 仅释放自己持有的槽位；旧任务迟到的回调不能清掉后来者的任务对象。
+function endFfmpegTask(task) {
+  if (!task) return;
+  task.child = null;
+  task.phase = 'done';
+  if (activeTask === task) activeTask = null;
+}
 
 function pathKey(file) {
   const resolved = path.resolve(file);
@@ -615,36 +724,62 @@ function removeCancelledOutput(output, existedBefore) {
   }
 }
 
-// 取消当前任务：置取消标记并结束子进程，close 回调里再清理半成品输出
+// 取消当前任务：置取消标记并结束子进程，close 回调里再清理半成品输出。
+// 探测阶段子进程尚未创建，标记留给调用方在 spawn 前检查。
 function cancelCurrentTask() {
-  cancelled = true;
-  if (currentChild) currentChild.kill();
+  const task = activeTask;
+  if (!task) return false;
+  task.cancelled = true;
+  if (task.child) task.child.kill();
+  return true;
 }
 
-// 是否有 ffmpeg 任务在跑（转码/合并/截取/预览/录屏转 MP4 都经 currentChild）
+// 任务从入口到 finally 都算运行中（含探测/能力查询阶段），
+// 供关闭窗口的 taskgate 判断忙碌，不再依赖子进程句柄是否已创建。
 function isTaskRunning() {
-  return currentChild !== null;
+  return activeTask !== null;
 }
 
-// 新任务开始前清空上一轮的取消标记；图片转换等复用 runFfmpegTask 的模块
-// 与转换/合并共用同一标记，不重置会让连续两次任务被旧标记污染
-function resetCancel() {
-  cancelled = false;
+// 清空指定任务（默认当前任务）的取消标记；图片转换等复用方在批量任务
+// 开始时调用，避免上一轮标记污染。只有调用方自己的 task 会被重置。
+function resetCancel(task = activeTask) {
+  if (task) task.cancelled = false;
 }
 
 // 供复用 runFfmpegTask 的模块在批量任务的文件间隙读取取消标记
-function isCancelled() {
-  return cancelled;
+function isCancelled(task = activeTask) {
+  return Boolean(task && task.cancelled);
 }
 
-// 通用 ffmpeg 任务执行器：spawn、stderr 日志转发、-progress 解析、结束处理
-// taskName 用于控制台日志措辞（转换/合并）
-function runFfmpegTask({ args, index, label, output, getDuration, onStderrText, send, taskName }) {
+// 通用 ffmpeg 任务执行器：spawn、stderr 日志转发、-progress 解析、结束处理。
+// task 由任务入口传入；未传时按单次任务自动占用槽位，兼容直接复用方。
+function runFfmpegTask(options) {
+  if (options.task) return runFfmpegTaskInTask(options.task, options);
+  const task = beginFfmpegTask(options.taskName || 'ffmpeg');
+  if (!task) {
+    // 直接调用方未走入口：明确告知忙碌，不与其并跑
+    if (options.send) {
+      options.send({
+        type: 'file-error',
+        index: options.index,
+        input: options.label,
+        error: t('main.err.taskBusy'),
+      });
+    }
+    return Promise.resolve({ ok: false, busy: true });
+  }
+  return runFfmpegTaskInTask(task, options).finally(() => endFfmpegTask(task));
+}
+
+function runFfmpegTaskInTask(task, { args, index, label, output, getDuration, onStderrText, send, taskName }) {
+  // 取消发生在探测阶段时禁止再 spawn；返回取消结果与既有契约一致
+  if (task.cancelled) return Promise.resolve({ ok: false, cancelled: true });
   return new Promise((resolve) => {
     // spawn 前记录 output 是否已存在：取消清理只删本次新产生的文件
     const outputExisted = Boolean(output) && fs.existsSync(output);
     const child = spawn(getFfmpegPath(), args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    currentChild = child;
+    task.child = child;
+    task.phase = 'run';
 
     let stderrTail = '';
     let errLineBuf = '';
@@ -705,17 +840,24 @@ function runFfmpegTask({ args, index, label, output, getDuration, onStderrText, 
       }
     });
 
+    // 只清理自己的句柄；旧任务迟到的 error/close 不得影响新任务
     child.on('error', (err) => {
-      currentChild = null;
+      if (task.child === child) {
+        task.child = null;
+        task.phase = 'done';
+      }
       send({ type: 'file-error', index, input: label, error: String(err) });
       resolve({ ok: false });
     });
 
     child.on('close', (code) => {
-      currentChild = null;
+      if (task.child === child) {
+        task.child = null;
+        task.phase = 'done';
+      }
       // 冲刷末尾未换行的日志
       if (errLineBuf.trim()) console.log(`[ffmpeg] ${errLineBuf.trim()}`);
-      if (cancelled) {
+      if (task.cancelled) {
         // 取消时清掉本次任务已写出的半成品，避免磁盘残留无法播放的残缺文件
         removeCancelledOutput(output, outputExisted);
         console.log(`[ffgui] 已取消 (${index + 1}): ${label}`);
@@ -740,7 +882,7 @@ function runFfmpegTask({ args, index, label, output, getDuration, onStderrText, 
   });
 }
 
-async function convertOne(job, input, index, send, outPath) {
+async function convertOne(task, job, input, index, send, outPath) {
   let args;
   try {
     const probe = await probeFile(input);
@@ -750,7 +892,8 @@ async function convertOne(job, input, index, send, outPath) {
         && !['mp3', 'm4a', 'flac'].includes(job.format)) {
       send({ type: 'file-warning', index, input, warning: t('main.warn.coverUnsupported') });
     }
-    if (cancelled) return { ok: false, cancelled: true };
+    // 探测期间可能已被取消：此处拦截可避免取消后仍启动子进程
+    if (task.cancelled) return { ok: false, cancelled: true };
   } catch (err) {
     send({ type: 'file-error', index, input, error: err.message });
     return { ok: false };
@@ -758,6 +901,7 @@ async function convertOne(job, input, index, send, outPath) {
   // 时长从 stderr 的 Duration 行惰性解析
   let duration = 0;
   return runFfmpegTask({
+    task,
     args,
     index,
     label: input,
@@ -771,24 +915,42 @@ async function convertOne(job, input, index, send, outPath) {
 
 // 主进程内部单文件转换入口：光盘等任务可直接复用，不新增渲染层 IPC。
 async function runSingleFileConversion({ job, input, output, send = () => {} }) {
-  cancelled = false;
-  return convertOne(job, input, 0, send, output);
+  const task = beginFfmpegTask('单文件转换');
+  if (!task) {
+    send({ type: 'file-error', index: 0, input, error: t('main.err.taskBusy') });
+    return { ok: false, busy: true };
+  }
+  try {
+    return await convertOne(task, job, input, 0, send, output);
+  } finally {
+    endFfmpegTask(task);
+  }
 }
 
 async function runJob(sender, job) {
   job = normalizeConvertJob(job);
-  cancelled = false;
-  const reserved = new Set(job.inputs.map(pathKey));
-  const outputs = job.inputs.map((input) => buildOutputPath(input, job.outputDir, job.format, reserved));
-  const results = [];
-  for (let i = 0; i < job.inputs.length; i++) {
-    if (cancelled) break;
-    results.push(await convertOne(job, job.inputs[i], i, (evt) => {
-      if (!sender.isDestroyed()) sender.send('ffgui:convert-event', evt);
-    }, outputs[i]));
+  const total = Array.isArray(job.inputs) ? job.inputs.length : 0;
+  const send = (evt) => {
+    if (!sender.isDestroyed()) sender.send('ffgui:convert-event', evt);
+  };
+  const task = beginFfmpegTask('转换');
+  if (!task) {
+    send({ type: 'file-error', index: 0, input: job.inputs[0] || '', error: t('main.err.taskBusy') });
+    return { total, done: 0, cancelled: false, busy: true };
   }
-  const done = results.filter((r) => r && r.ok).length;
-  return { total: job.inputs.length, done, cancelled };
+  try {
+    const reserved = new Set(job.inputs.map(pathKey));
+    const outputs = job.inputs.map((input) => buildOutputPath(input, job.outputDir, job.format, reserved));
+    const results = [];
+    for (let i = 0; i < job.inputs.length; i++) {
+      if (task.cancelled) break;
+      results.push(await convertOne(task, job, job.inputs[i], i, send, outputs[i]));
+    }
+    const done = results.filter((r) => r && r.ok).length;
+    return { total: job.inputs.length, done, cancelled: task.cancelled };
+  } finally {
+    endFfmpegTask(task);
+  }
 }
 
 // ---------- 媒体探测 / 音视频合并 ----------
@@ -827,6 +989,11 @@ async function probeFile(file) {
     // 探测失败，按无流处理
   }
   return info;
+}
+
+// 媒体探测（合并页判断音/视频、时长、分辨率）：有界并发，结果顺序与入参一致
+function probeMediaFiles(files) {
+  return mapWithConcurrency(files, PROBE_CONCURRENCY, probeFile);
 }
 
 // 合并输出文件名：merged_20260810-190530.mp4，避免覆盖已有文件
@@ -976,7 +1143,6 @@ function buildMergeArgs(job, probes, useX264) {
 }
 
 async function runMerge(sender, job) {
-  cancelled = false;
   const send = (evt) => {
     if (!sender.isDestroyed()) sender.send('ffgui:convert-event', evt);
   };
@@ -985,51 +1151,59 @@ async function runMerge(sender, job) {
     return { total: 1, done: 0, cancelled: false };
   };
 
-  const hasSubtitle = !!(job.subtitle && job.subtitle.path);
-  if (!job.inputs || job.inputs.length < (hasSubtitle ? 1 : 2)) {
-    return fail(hasSubtitle ? t('main.err.mergeNeedOne') : t('main.err.mergeNeedTwo'));
-  }
-
-  const probes = await Promise.all(job.inputs.map(probeFile));
-  if (probes.some((p) => !p.hasVideo && !p.hasAudio)) {
-    return fail(t('main.err.mergeUnrecognized'));
-  }
-
-  const anyVideo = probes.some((p) => p.hasVideo);
-  if (hasSubtitle && !anyVideo) {
-    return fail(t('main.err.mergeAudioSubtitle'));
-  }
-  if (anyVideo && AUDIO_ONLY_FORMATS.has(job.format)) {
-    return fail(t('main.err.mergeVideoFormat'));
-  }
-  if (!anyVideo && !AUDIO_ONLY_FORMATS.has(job.format)) {
-    return fail(t('main.err.mergeAudioFormat'));
-  }
-
-  // libx264 可用则优先使用，否则交给容器默认编码器
-  const caps = await getCapabilities();
-  const useX264 = caps.encoders.video.some((e) => e.name === 'libx264');
-
-  if (cancelled) return { total: 1, done: 0, cancelled: true };
-  let args;
+  const task = beginFfmpegTask('合并');
+  if (!task) return fail(t('main.err.taskBusy'));
   try {
-    ({ args } = buildMergeArgs(job, probes, useX264));
-  } catch (err) {
-    return fail(err.message);
-  }
-  const totalDuration = probes.reduce((sum, p) => sum + p.duration, 0);
-  const output = args[args.length - 1];
+    const hasSubtitle = !!(job.subtitle && job.subtitle.path);
+    if (!job.inputs || job.inputs.length < (hasSubtitle ? 1 : 2)) {
+      return fail(hasSubtitle ? t('main.err.mergeNeedOne') : t('main.err.mergeNeedTwo'));
+    }
 
-  const result = await runFfmpegTask({
-    args,
-    index: 0,
-    label: t('main.label.mergeFiles', { n: probes.length }),
-    output,
-    getDuration: () => totalDuration,
-    send,
-    taskName: '合并',
-  });
-  return { total: 1, done: result.ok ? 1 : 0, cancelled };
+    const probes = await mapWithConcurrency(job.inputs, PROBE_CONCURRENCY, probeFile);
+    if (probes.some((p) => !p.hasVideo && !p.hasAudio)) {
+      return fail(t('main.err.mergeUnrecognized'));
+    }
+
+    const anyVideo = probes.some((p) => p.hasVideo);
+    if (hasSubtitle && !anyVideo) {
+      return fail(t('main.err.mergeAudioSubtitle'));
+    }
+    if (anyVideo && AUDIO_ONLY_FORMATS.has(job.format)) {
+      return fail(t('main.err.mergeVideoFormat'));
+    }
+    if (!anyVideo && !AUDIO_ONLY_FORMATS.has(job.format)) {
+      return fail(t('main.err.mergeAudioFormat'));
+    }
+
+    // libx264 可用则优先使用，否则交给容器默认编码器
+    const caps = await getCapabilities();
+    const useX264 = caps.encoders.video.some((e) => e.name === 'libx264');
+
+    // 能力探测/试编码期间也可能被取消，spawn 前再检查一次
+    if (task.cancelled) return { total: 1, done: 0, cancelled: true };
+    let args;
+    try {
+      ({ args } = buildMergeArgs(job, probes, useX264));
+    } catch (err) {
+      return fail(err.message);
+    }
+    const totalDuration = probes.reduce((sum, p) => sum + p.duration, 0);
+    const output = args[args.length - 1];
+
+    const result = await runFfmpegTask({
+      task,
+      args,
+      index: 0,
+      label: t('main.label.mergeFiles', { n: probes.length }),
+      output,
+      getDuration: () => totalDuration,
+      send,
+      taskName: '合并',
+    });
+    return { total: 1, done: result.ok ? 1 : 0, cancelled: task.cancelled };
+  } finally {
+    endFfmpegTask(task);
+  }
 }
 
 // ---------- 音视频截取（无损切）/ 预览副本 / 抓帧 ----------
@@ -1048,29 +1222,38 @@ function buildClipArgs(job, outPath) {
 }
 
 async function runClip(sender, job) {
-  cancelled = false;
   const send = (evt) => {
     if (!sender.isDestroyed()) sender.send('ffgui:convert-event', evt);
   };
-  const start = Number(job.start);
-  const end = Number(job.end);
-  if (!job.input || !(start >= 0) || !(end > start)) {
-    send({ type: 'file-error', index: 0, input: t('main.label.clipTask'), error: t('main.err.clipTimeInvalid') });
-    return { total: 1, done: 0, cancelled: false };
+  const task = beginFfmpegTask('截取');
+  if (!task) {
+    send({ type: 'file-error', index: 0, input: t('main.label.clipTask'), error: t('main.err.taskBusy') });
+    return { total: 1, done: 0, cancelled: false, busy: true };
   }
-  // 输出与源文件同目录同扩展名；同名时 buildOutputPath 自动加 _ffgui 后缀
-  const ext = path.extname(job.input).slice(1).toLowerCase() || 'mp4';
-  const outPath = buildOutputPath(job.input, job.outputDir, ext);
-  const result = await runFfmpegTask({
-    args: buildClipArgs({ input: job.input, start, end }, outPath),
-    index: 0,
-    label: job.input,
-    output: outPath,
-    getDuration: () => end - start,
-    send,
-    taskName: '截取',
-  });
-  return { total: 1, done: result.ok ? 1 : 0, cancelled };
+  try {
+    const start = Number(job.start);
+    const end = Number(job.end);
+    if (!job.input || !(start >= 0) || !(end > start)) {
+      send({ type: 'file-error', index: 0, input: t('main.label.clipTask'), error: t('main.err.clipTimeInvalid') });
+      return { total: 1, done: 0, cancelled: false };
+    }
+    // 输出与源文件同目录同扩展名；同名时 buildOutputPath 自动加 _ffgui 后缀
+    const ext = path.extname(job.input).slice(1).toLowerCase() || 'mp4';
+    const outPath = buildOutputPath(job.input, job.outputDir, ext);
+    const result = await runFfmpegTask({
+      task,
+      args: buildClipArgs({ input: job.input, start, end }, outPath),
+      index: 0,
+      label: job.input,
+      output: outPath,
+      getDuration: () => end - start,
+      send,
+      taskName: '截取',
+    });
+    return { total: 1, done: result.ok ? 1 : 0, cancelled: task.cancelled };
+  } finally {
+    endFfmpegTask(task);
+  }
 }
 
 // 预览副本：浏览器无法解码时兜底（wmv/flv，或封装了非常规编码的 mkv/avi 等；
@@ -1081,39 +1264,48 @@ function getPreviewDir() {
 }
 
 async function runPreview(sender, job) {
-  cancelled = false;
   const send = (evt) => {
     if (!sender.isDestroyed()) sender.send('ffgui:convert-event', evt);
   };
-  const dir = getPreviewDir();
-  fs.mkdirSync(dir, { recursive: true });
-  // 单槽位：生成前清掉旧副本（旧副本可能正被 <video> 占用，删除失败则忽略）
-  for (const name of fs.readdirSync(dir)) {
-    if (name.startsWith('preview.')) {
-      try { fs.unlinkSync(path.join(dir, name)); } catch { /* 占用中则忽略 */ }
+  const task = beginFfmpegTask('生成预览');
+  if (!task) {
+    send({ type: 'file-error', index: 0, input: job.input, error: t('main.err.taskBusy') });
+    return { ok: false, cancelled: false, output: null, busy: true };
+  }
+  try {
+    const dir = getPreviewDir();
+    fs.mkdirSync(dir, { recursive: true });
+    // 单槽位：生成前清掉旧副本（旧副本可能正被 <video> 占用，删除失败则忽略）
+    for (const name of fs.readdirSync(dir)) {
+      if (name.startsWith('preview.')) {
+        try { fs.unlinkSync(path.join(dir, name)); } catch { /* 占用中则忽略 */ }
+      }
     }
+    const outPath = path.join(dir, job.hasVideo ? 'preview.mp4' : 'preview.m4a');
+    const args = ['-hide_banner', '-y', '-i', job.input];
+    if (job.hasVideo) {
+      args.push('-vf', "scale='min(960,iw)':-2", '-c:v', 'libx264',
+        '-preset', 'ultrafast', '-crf', '30');
+      if (job.hasAudio) args.push('-c:a', 'aac', '-b:a', '96k');
+      else args.push('-an');
+    } else {
+      args.push('-vn', '-c:a', 'aac', '-b:a', '128k');
+    }
+    args.push('-nostats', '-progress', 'pipe:1', outPath);
+    const result = await runFfmpegTask({
+      task,
+      args,
+      index: 0,
+      label: job.input,
+      output: outPath,
+      getDuration: () => Number(job.duration) || 0,
+      send,
+      taskName: '生成预览',
+    });
+    return { ok: result.ok, cancelled: task.cancelled, output: result.ok ? outPath : null };
+  } finally {
+    endFfmpegTask(task);
   }
-  const outPath = path.join(dir, job.hasVideo ? 'preview.mp4' : 'preview.m4a');
-  const args = ['-hide_banner', '-y', '-i', job.input];
-  if (job.hasVideo) {
-    args.push('-vf', "scale='min(960,iw)':-2", '-c:v', 'libx264',
-      '-preset', 'ultrafast', '-crf', '30');
-    if (job.hasAudio) args.push('-c:a', 'aac', '-b:a', '96k');
-    else args.push('-an');
-  } else {
-    args.push('-vn', '-c:a', 'aac', '-b:a', '128k');
-  }
-  args.push('-nostats', '-progress', 'pipe:1', outPath);
-  const result = await runFfmpegTask({
-    args,
-    index: 0,
-    label: job.input,
-    output: outPath,
-    getDuration: () => Number(job.duration) || 0,
-    send,
-    taskName: '生成预览',
-  });
-  return { ok: result.ok, cancelled, output: result.ok ? outPath : null };
 }
 
 // ---------- 屏幕录制（分块写盘 / 转 MP4） ----------
@@ -1151,39 +1343,235 @@ function registerDisplayMediaHandler() {
   });
 }
 
-// 录制输出流：path -> WriteStream。渲染进程 MediaRecorder 按 1s 分块经 IPC 流式追加，
-// 每次 write 等回调返回（背压），长录制不会撑爆内存
+// 录制输出流：path -> { stream, everOpened, error, discarded }。渲染进程 MediaRecorder
+// 按 1s 分块经 IPC 流式追加，每次 write 等回调返回（背压），长录制不会撑爆内存
 const recordStreams = new Map();
 
-// 关闭窗口前判断是否还有录制在写盘
+// 关闭窗口前判断是否还有录制在写盘（含 open 尚未完成的流）
 function isRecording() {
   return recordStreams.size > 0;
 }
 
-// 丢弃单个未完成的录制：销毁写流并删除半成品文件
-function discardRecord(targetPath) {
-  const stream = recordStreams.get(targetPath);
-  recordStreams.delete(targetPath);
-  if (stream) stream.destroy();
-  try {
-    fs.unlinkSync(targetPath);
-  } catch {
-    // 文件不存在（如尚未写入分块）则忽略
-  }
-  console.log(`[ffgui] 已丢弃未完成的录制: ${targetPath}`);
-  return true;
+// 写流出错后不要立刻删登记项：还要等 'close'（fd 真正关闭）再删，
+// 否则渲染层紧接着 recordDiscard 时会在 Windows 上遇到文件仍被占用（EBUSY），
+// 半成品删不掉。open 前就失败的流没有可用 fd/文件，调用方自行立即移出。
+function dropRecordOnClose(targetPath, entry) {
+  if (entry.dropWatched) return;
+  entry.dropWatched = true;
+  entry.stream.once('close', () => {
+    // 丢弃/保存流程自己负责关闭与移出登记项，迟到的 close 不能抢先释放槽位
+    if (entry.discarded || entry.finishing) return;
+    if (recordStreams.get(targetPath) === entry) recordStreams.delete(targetPath);
+  });
 }
 
-// 关闭窗口前丢弃全部未完成的录制（IPC 未走 recordDiscard 时由 taskgate 调用）
+// 开始录制写盘：从创建起就挂 'error'，只有 'open' 成功才 resolve(true)。
+// 目录不存在/无权限/磁盘错误都可能在 open 阶段失败，绝不能留下无人监听的
+// 'error' 冒成未捕获异常；open 失败立即移出 map（isRecording 随之为 false），
+// open 成功后出错则等 'close' 再移出（见 dropRecordOnClose）。
+function startRecord(targetPath) {
+  return new Promise((resolve, reject) => {
+    if (recordStreams.has(targetPath)) {
+      reject(new Error(t('main.err.recordBusy')));
+      return;
+    }
+    let stream;
+    try {
+      stream = fs.createWriteStream(targetPath);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const entry = { stream, everOpened: false, error: null, discarded: false };
+    recordStreams.set(targetPath, entry);
+    let settled = false;
+    stream.on('error', (err) => {
+      entry.error = err;
+      if (entry.discarded || entry.finishing) {
+        // 丢弃/保存流程负责关闭与移出登记项，error 迟到也不能提前释放
+      } else if (entry.everOpened) {
+        dropRecordOnClose(targetPath, entry);
+      } else if (recordStreams.get(targetPath) === entry) {
+        // open 都没成功：没有 fd/文件需要等 close，立即释放槽位（渲染层收到 reject 后不会 discard）
+        recordStreams.delete(targetPath);
+      }
+      console.log(`[ffgui] 录制写盘失败: ${targetPath} (${err && err.message ? err.message : err})`);
+      if (!settled) {
+        settled = true;
+        reject(err);
+      }
+    });
+    stream.once('open', () => {
+      // open 前已被丢弃：不再对外报“已开始”，文件由 discardRecord 的 close 回调清理
+      if (entry.discarded || recordStreams.get(targetPath) !== entry) {
+        if (!settled) {
+          settled = true;
+          reject(new Error(t('main.err.recordStreamMissing')));
+        }
+        return;
+      }
+      entry.everOpened = true;
+      if (!settled) {
+        settled = true;
+        console.log(`[ffgui] 录制写盘开始: ${targetPath}`);
+        resolve(true);
+      }
+    });
+  });
+}
+
+// 追加一个录制分块；写流必须已由 startRecord 创建且可用，绝不事后新建（'w' 会截断
+// 已完成的文件）。停止后迟到的分块、写盘出错后的分块一律拒绝，write 回调返回前
+// 不 resolve（背压）。
+function writeRecordChunk(targetPath, buf) {
+  return new Promise((resolve, reject) => {
+    const entry = recordStreams.get(targetPath);
+    const missing = () => reject(new Error(t('main.err.recordStreamMissing')));
+    if (!entry) {
+      missing();
+      return;
+    }
+    if (entry.error) {
+      reject(entry.error);
+      return;
+    }
+    const stream = entry.stream;
+    // finishing 后（end 已调用或即将调用）绝不接受新分块；discarded 同理
+    if (entry.finishing || entry.discarded
+      || stream.destroyed || stream.closed || stream.writableEnded) {
+      missing();
+      return;
+    }
+    const fail = (err) => {
+      entry.error = err;
+      dropRecordOnClose(targetPath, entry);
+      try { stream.destroy(); } catch { /* 已销毁 */ }
+      reject(err);
+    };
+    try {
+      stream.write(Buffer.from(buf), (err) => {
+        if (err) fail(err);
+        else resolve(true);
+      });
+    } catch (err) {
+      // 流已销毁等同步异常也不能冒泡成未捕获错误
+      fail(err);
+    }
+  });
+}
+
+// 丢弃单个未完成的录制：open 尚在途中时先 destroy，等 'close'（fd 已关闭）再删，
+// 避免“先删后建”留下空文件。登记项一直保留到写流 close、文件删除完成才移出 map，
+// 因此 taskgate.isBusy() 在清理真正落地前始终为 true（shutdown 不会提前退出）。
+// 返回可等待的 Promise；重复调用共享同一次清理。
+function discardRecord(targetPath) {
+  const entry = recordStreams.get(targetPath);
+  if (!entry) {
+    // 没有登记：文件可能已关闭，直接删（不存在则忽略）
+    try {
+      fs.unlinkSync(targetPath);
+    } catch {
+      // 文件不存在（如尚未写入分块）则忽略
+    }
+    return Promise.resolve(true);
+  }
+  if (entry.discarded) return entry.cleanup;
+  if (entry.finishing) {
+    // 正在保存（end/重封装中）：不当半成品删除，等保存完成
+    return entry.finishPromise || Promise.resolve(false);
+  }
+  entry.discarded = true;
+  console.log(`[ffgui] 已丢弃未完成的录制: ${targetPath}`);
+  entry.cleanup = new Promise((resolve) => {
+    const stream = entry.stream;
+    const removeFile = () => {
+      // close 与迟到 error 可能都触发清理：只做一次
+      if (entry.cleaned) return;
+      entry.cleaned = true;
+      try {
+        fs.unlinkSync(targetPath);
+      } catch {
+        // 文件不存在则忽略
+      }
+      if (recordStreams.get(targetPath) === entry) recordStreams.delete(targetPath);
+      resolve(true);
+    };
+    if (stream.closed) {
+      removeFile();
+      return;
+    }
+    stream.once('close', removeFile);
+    try {
+      stream.destroy();
+    } catch {
+      // destroy 抛错（已销毁）：仍等 close，没有再兜底删除
+      if (stream.closed) removeFile();
+    }
+  });
+  return entry.cleanup;
+}
+
+// 关闭窗口/退出前丢弃全部未完成的录制（IPC 未走 recordDiscard 时由 taskgate 调用）。
+// 返回 Promise：全部清理（或正在进行的保存）落地后 resolve。正在 finish 的录制
+// 不删除，只等它保存完成——taskgate 即使不 await 也会因登记项仍在而 isBusy=true。
 function discardOpenRecords() {
   const paths = [...recordStreams.keys()];
-  for (const targetPath of paths) discardRecord(targetPath);
-  return paths.length;
+  const waits = [];
+  for (const targetPath of paths) {
+    const entry = recordStreams.get(targetPath);
+    if (!entry) continue;
+    if (entry.finishing) {
+      waits.push(entry.finishPromise || Promise.resolve(false));
+      continue;
+    }
+    waits.push(discardRecord(targetPath));
+  }
+  return Promise.all(waits).then(() => paths.length);
+}
+
+// 用完整的临时产物替换原录制文件，失败时保证原文件还在原位置。
+// 先尝试直接 rename（POSIX 原子替换；Windows 上 libuv 用 MOVEFILE_REPLACE_EXISTING，
+// 目标可被覆盖）——只有直接替换失败（播放器/杀软占用等）才退回备份流程：
+// 原文件 → .ffgui-backup → 临时产物 → 原位置，任一步失败都把备份恢复回原位置。
+// 返回 { ok, error, keepTmp }：keepTmp 表示恢复也失败、临时产物需保留待手工处理。
+function replaceRecordFile(tmpPath, targetPath) {
+  const backupPath = `${targetPath}.ffgui-backup`;
+  // 残留备份说明上次恢复失败、里面可能是唯一一份原文件：不覆盖也不删除，
+  // 直接放弃替换（原文件若还在原位置则毫发无损）
+  if (fs.existsSync(backupPath)) {
+    return { ok: false, error: new Error(`备份文件已存在，跳过替换: ${backupPath}`) };
+  }
+  try {
+    fs.renameSync(tmpPath, targetPath);
+    return { ok: true };
+  } catch {
+    // 直接替换不可用，走备份/恢复流程
+  }
+  try {
+    fs.renameSync(targetPath, backupPath);
+  } catch (err) {
+    // 原文件动不了：原位置未受影响
+    return { ok: false, error: err };
+  }
+  try {
+    fs.renameSync(tmpPath, targetPath);
+    try { fs.unlinkSync(backupPath); } catch { /* 备份删除失败不影响新文件 */ }
+    return { ok: true };
+  } catch (err) {
+    try {
+      fs.renameSync(backupPath, targetPath);
+      return { ok: false, error: err };
+    } catch (restoreErr) {
+      // 原文件仍完整地留在 backupPath，临时产物也保留，避免两份数据都丢
+      console.log(`[ffgui] 重封装替换失败且恢复原文件失败，原文件保留在: ${backupPath}`);
+      return { ok: false, error: restoreErr, keepTmp: true };
+    }
+  }
 }
 
 // 录制收尾自动重封装：MediaRecorder 产出的是直播式 WebM（无 Cues 快进索引、无有效
 // 总时长，播放器无法拖动进度条），用 ffmpeg -c copy 重写容器补全后替换原文件。
-// 重封装失败只记日志、保留原始文件，绝不影响保存结果
+// 重封装/替换失败只记日志、保留原始文件，绝不影响保存结果
 function remuxRecordInPlace(targetPath) {
   return new Promise((resolve) => {
     const tmpPath = targetPath.replace(/(\.webm)?$/i, '.ffgui-remux.webm');
@@ -1191,6 +1579,7 @@ function remuxRecordInPlace(targetPath) {
       '-hide_banner', '-y', '-i', targetPath, '-c', 'copy', tmpPath,
     ], { maxBuffer: 16 * 1024 * 1024 }, (err) => {
       let ok = false;
+      let replaced = null;
       if (!err) {
         try {
           // 产物异常（不存在或空文件）视为失败，保留原文件
@@ -1200,19 +1589,17 @@ function remuxRecordInPlace(targetPath) {
         }
       }
       if (ok) {
-        try {
-          // Windows 上 rename 不能覆盖已存在文件，先删原文件再改名
-          fs.unlinkSync(targetPath);
-          fs.renameSync(tmpPath, targetPath);
+        replaced = replaceRecordFile(tmpPath, targetPath);
+        ok = replaced.ok;
+        if (ok) {
           console.log(`[ffgui] 录制文件已重封装补全索引: ${targetPath}`);
-        } catch (renameErr) {
-          ok = false;
-          console.log(`[ffgui] 重封装产物替换原文件失败，保留原始文件: ${renameErr.message}`);
+        } else {
+          console.log(`[ffgui] 重封装产物替换原文件失败，保留原始文件: ${replaced.error && replaced.error.message}`);
         }
       } else {
         console.log(`[ffgui] 录制文件重封装失败，保留原始文件: ${targetPath}${err ? ` (${err.message})` : ''}`);
       }
-      if (!ok) {
+      if (!ok && !(replaced && replaced.keepTmp)) {
         try { fs.unlinkSync(tmpPath); } catch { /* 临时文件不存在则忽略 */ }
       }
       resolve(ok);
@@ -1220,35 +1607,181 @@ function remuxRecordInPlace(targetPath) {
   });
 }
 
+// 录制结束：关闭写流 → 重封装补全索引 → 返回文件大小。
+// 登记项在整个收尾期间保留（end 回调与 remux 都算），isRecording() 始终为 true，
+// 退出流程会等保存完成而不是把它当半成品删掉；完成后才移出 map。
+// 幂等：重复 recordFinish 返回同一个 Promise（'error' 与 'end' 先后到达也只收尾一次）。
+function finishRecord(targetPath) {
+  const existing = recordStreams.get(targetPath);
+  if (!existing) {
+    // 未开始、已丢弃或已收尾：不再重封装，只回报现存文件大小
+    let size = 0;
+    try {
+      size = fs.statSync(targetPath).size;
+    } catch {
+      size = 0;
+    }
+    return Promise.resolve({ ok: false, path: targetPath, size });
+  }
+  if (existing.finishPromise) return existing.finishPromise;
+  if (existing.discarded) {
+    // 正在丢弃，保存不再介入（避免一边重封装一边 unlink）
+    return Promise.resolve({ ok: false, path: targetPath, size: 0 });
+  }
+  const entry = existing;
+  entry.finishing = true;
+  entry.finishPromise = new Promise((resolve) => {
+    const stream = entry.stream;
+    let settled = false;
+    const release = () => {
+      if (recordStreams.get(targetPath) === entry) recordStreams.delete(targetPath);
+    };
+    const finalize = async (ok) => {
+      let size = 0;
+      try {
+        size = fs.statSync(targetPath).size;
+      } catch {
+        // 文件不存在则按失败处理
+        ok = false;
+      }
+      if (ok) {
+        // MediaRecorder 产物无 Cues/时长，自动重封装补全；失败保留原文件
+        if (await remuxRecordInPlace(targetPath)) {
+          try {
+            size = fs.statSync(targetPath).size;
+          } catch {
+            ok = false;
+          }
+        }
+        if (ok) {
+          console.log(`[ffgui] 录制已保存: ${targetPath} (${(size / 1024 / 1024).toFixed(1)} MB)`);
+        }
+      }
+      release();
+      resolve({ ok, path: targetPath, size });
+    };
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      finalize(ok).catch(() => {
+        release();
+        resolve({ ok: false, path: targetPath, size: 0 });
+      });
+    };
+    // end 之后的迟到 error 也要有监听，避免未捕获；先到者定结果
+    stream.once('error', () => done(false));
+    if (entry.error || stream.destroyed || stream.closed) {
+      // 写盘已失败/流已关闭：等 fd 关闭再回报失败，绝不进入重封装
+      if (stream.closed) {
+        done(false);
+        return;
+      }
+      stream.once('close', () => done(false));
+      try { stream.destroy(); } catch { /* close 事件仍会到达 */ }
+      return;
+    }
+    try {
+      stream.end(() => done(true));
+    } catch {
+      done(false);
+    }
+  });
+  return entry.finishPromise;
+}
+
 // 录制结果转 MP4：视频流无损复制（VP9 封装进 MP4），Opus 重封装为 AAC（MP4 不支持 Opus）
 async function runRecordRemux(sender, input) {
-  cancelled = false;
   const send = (evt) => {
     if (!sender.isDestroyed()) sender.send('ffgui:convert-event', evt);
   };
-  const probe = await probeFile(input);
-  if (!probe.hasVideo) {
-    send({ type: 'file-error', index: 0, input, error: t('main.err.recordNoVideo') });
-    return { done: 0, cancelled: false, output: null };
+  const task = beginFfmpegTask('转 MP4');
+  if (!task) {
+    send({ type: 'file-error', index: 0, input, error: t('main.err.taskBusy') });
+    return { done: 0, cancelled: false, output: null, busy: true };
   }
-  const outPath = buildOutputPath(input, null, 'mp4');
-  const args = ['-hide_banner', '-y', '-i', input, '-c:v', 'copy'];
-  if (probe.hasAudio) {
-    args.push('-c:a', 'aac', '-b:a', '128k');
-  } else {
-    args.push('-an');
+  try {
+    const probe = await probeFile(input);
+    if (task.cancelled) return { done: 0, cancelled: true, output: null };
+    if (!probe.hasVideo) {
+      send({ type: 'file-error', index: 0, input, error: t('main.err.recordNoVideo') });
+      return { done: 0, cancelled: false, output: null };
+    }
+    const outPath = buildOutputPath(input, null, 'mp4');
+    const args = ['-hide_banner', '-n', '-i', input, '-c:v', 'copy'];
+    if (probe.hasAudio) {
+      args.push('-c:a', 'aac', '-b:a', '128k');
+    } else {
+      args.push('-an');
+    }
+    args.push('-nostats', '-progress', 'pipe:1', outPath);
+    const result = await runFfmpegTask({
+      task,
+      args,
+      index: 0,
+      label: input,
+      output: outPath,
+      getDuration: () => probe.duration,
+      send,
+      taskName: '转 MP4',
+    });
+    return { done: result.ok ? 1 : 0, cancelled: task.cancelled, output: result.ok ? outPath : null };
+  } finally {
+    endFfmpegTask(task);
   }
-  args.push('-nostats', '-progress', 'pipe:1', outPath);
+}
+
+// 抓帧到指定路径：先写同目录临时 PNG，成功后再换入目标文件。
+// ffmpeg 失败/取消时只清理临时文件，用户已选定的旧图片保持原样；换入失败也不留残渣。
+async function captureFrameToFile(task, input, time, outputPath) {
+  const dir = path.dirname(outputPath);
+  const tmpPath = path.join(dir, `.${path.basename(outputPath)}.ffgui-${task.id}-${Date.now()}.png`);
+  // -ss 放 -i 前快速定位；输出为图像（重新编码单帧），时间点精确
+  const args = ['-hide_banner', '-y', '-ss', String(Number(time) || 0), '-i', input,
+    '-frames:v', '1', '-nostats', '-progress', 'pipe:1', tmpPath];
   const result = await runFfmpegTask({
+    task,
     args,
     index: 0,
     label: input,
-    output: outPath,
-    getDuration: () => probe.duration,
-    send,
-    taskName: '转 MP4',
+    output: tmpPath,
+    getDuration: () => 0,
+    send: () => {},
+    taskName: '抓帧',
   });
-  return { done: result.ok ? 1 : 0, cancelled, output: result.ok ? outPath : null };
+  if (!result.ok) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch (err) {
+      // 取消时 runFfmpegTask 已删掉临时文件，ENOENT 属正常
+      if (!err || err.code !== 'ENOENT') {
+        console.log(`[ffgui] 清理临时截图失败: ${tmpPath} (${err && err.message ? err.message : err})`);
+      }
+    }
+    return { ok: false, cancelled: Boolean(result.cancelled) };
+  }
+  try {
+    fs.renameSync(tmpPath, outputPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // 临时文件已不存在则忽略
+    }
+    throw err;
+  }
+  return { ok: true, output: outputPath };
+}
+
+// 沙箱化 preload 的 url 模块只有旧版 parse/resolve，没有 pathToFileURL；
+// 由主进程用 Node 实现计算后经同步 IPC 返回（preload 的 pathToFileUrl 保持同步）
+function fileUrlForPath(p) {
+  if (typeof p !== 'string' || !p) return '';
+  try {
+    return pathToFileURL(p).href;
+  } catch (err) {
+    console.log(`[ffgui] 本地路径转 file URL 失败: ${p} (${err && err.message ? err.message : err})`);
+    return '';
+  }
 }
 
 // ---------- IPC ----------
@@ -1258,17 +1791,12 @@ function registerIpc() {
 
   ipcMain.handle('ffgui:getCapabilities', () => getCapabilities());
 
-  // 删除能力缓存文件，下次调用 getCapabilities 时重新探测
-  ipcMain.handle('ffgui:clearCapsCache', () => {
-    try {
-      fs.unlinkSync(getCachePath());
-      console.log('[ffgui] 已清除 ffmpeg 能力缓存');
-    } catch (err) {
-      if (err.code !== 'ENOENT') throw err;
-      // 缓存本就不存在，视为已清除
-    }
-    return true;
+  // preload 沙箱内没有 pathToFileURL：<video> 播放本地文件前同步取 file:// URL
+  ipcMain.on('ffgui:path-to-file-url', (event, p) => {
+    event.returnValue = fileUrlForPath(p);
   });
+
+  ipcMain.handle('ffgui:clearCapsCache', () => clearCapsCache());
 
   ipcMain.handle('ffgui:pickMediaFiles', async (event) => {
     const win = require('electron').BrowserWindow.fromWebContents(event.sender);
@@ -1295,7 +1823,7 @@ function registerIpc() {
   ipcMain.handle('ffgui:convert', (event, job) => runJob(event.sender, job));
 
   // 媒体探测（合并页用于判断音/视频、时长、分辨率）
-  ipcMain.handle('ffgui:probeMedia', (_event, files) => Promise.all(files.map(probeFile)));
+  ipcMain.handle('ffgui:probeMedia', (_event, files) => probeMediaFiles(files));
 
   // 字幕文件选择与时长探测（ffmpeg -i 读不到字幕时长，直接解析文本时间戳）
   ipcMain.handle('ffgui:pickSubtitle', async (event) => {
@@ -1327,11 +1855,16 @@ function registerIpc() {
       filters: [{ name: t('main.dialog.filterPng'), extensions: ['png'] }],
     });
     if (res.canceled || !res.filePath) return null;
-    // -ss 放 -i 前快速定位；输出为图像（重新编码单帧），时间点精确
-    await runFfmpeg(['-hide_banner', '-y', '-ss', String(Number(payload.time) || 0),
-      '-i', payload.input, '-frames:v', '1', res.filePath]);
-    if (!fs.existsSync(res.filePath)) {
-      throw new Error(t('main.err.captureFrameFailed'));
+    // 抓帧也是一次 ffmpeg 任务：经统一任务槽位与进度解析，避免与其他任务并跑
+    const task = beginFfmpegTask('抓帧');
+    if (!task) throw new Error(t('main.err.taskBusy'));
+    try {
+      const result = await captureFrameToFile(task, payload.input, payload.time, res.filePath);
+      if (!result.ok) {
+        throw new Error(result.cancelled ? t('main.err.cancelled') : t('main.err.captureFrameFailed'));
+      }
+    } finally {
+      endFfmpegTask(task);
     }
     console.log(`[ffgui] 已保存截图: ${res.filePath}`);
     return res.filePath;
@@ -1355,67 +1888,15 @@ function registerIpc() {
     return res.canceled || !res.filePath ? null : res.filePath;
   });
 
-  // 开始录制写盘：显式创建输出流。同路径已有流则报错——配合渲染层的防重入，
-  // 杜绝两个录制写同一文件造成截断损坏
-  ipcMain.handle('ffgui:recordStart', (_event, targetPath) => {
-    if (recordStreams.has(targetPath)) {
-      throw new Error(t('main.err.recordBusy'));
-    }
-    const stream = fs.createWriteStream(targetPath);
-    recordStreams.set(targetPath, stream);
-    console.log(`[ffgui] 录制写盘开始: ${targetPath}`);
-    return true;
-  });
+  // 开始录制写盘：显式创建输出流，流成功 open 才返回成功。同路径已有流则报错——
+  // 配合渲染层的防重入，杜绝两个录制写同一文件造成截断损坏
+  ipcMain.handle('ffgui:recordStart', (_event, targetPath) => startRecord(targetPath));
 
-  // 追加一个录制分块；写流必须已由 recordStart 创建，绝不事后新建（'w' 会截断
-  // 已完成的文件）——停止后迟到的分块在这里被拒绝；write 回调返回前不 resolve（背压）
-  ipcMain.handle('ffgui:recordWriteChunk', (event, targetPath, buf) => new Promise((resolve, reject) => {
-    const stream = recordStreams.get(targetPath);
-    if (!stream) {
-      reject(new Error(t('main.err.recordStreamMissing')));
-      return;
-    }
-    stream.write(Buffer.from(buf), (err) => {
-      if (err) {
-        recordStreams.delete(targetPath);
-        reject(err);
-      } else {
-        resolve(true);
-      }
-    });
-  }));
+  // 追加一个录制分块：停止后迟到的分块、写失败后的分块都被拒绝（见 writeRecordChunk）
+  ipcMain.handle('ffgui:recordWriteChunk', (_event, targetPath, buf) => writeRecordChunk(targetPath, buf));
 
-  // 录制结束：关闭写流，重封装补全索引后返回文件大小
-  ipcMain.handle('ffgui:recordFinish', (event, targetPath) => new Promise((resolve) => {
-    const stream = recordStreams.get(targetPath);
-    const done = (ok) => {
-      const finish = async () => {
-        let size = 0;
-        try {
-          size = fs.statSync(targetPath).size;
-        } catch {
-          // 文件不存在则按失败处理
-          ok = false;
-        }
-        if (ok) {
-          // MediaRecorder 产物无 Cues/时长，自动重封装补全；失败保留原文件
-          if (await remuxRecordInPlace(targetPath)) {
-            size = fs.statSync(targetPath).size;
-          }
-          console.log(`[ffgui] 录制已保存: ${targetPath} (${(size / 1024 / 1024).toFixed(1)} MB)`);
-        }
-        resolve({ ok, path: targetPath, size });
-      };
-      finish();
-    };
-    if (!stream) {
-      done(false);
-      return;
-    }
-    recordStreams.delete(targetPath);
-    stream.once('error', () => done(false));
-    stream.end(() => done(true));
-  }));
+  // 录制结束：关闭写流，重封装补全索引后返回文件大小（只收尾一次，见 finishRecord）
+  ipcMain.handle('ffgui:recordFinish', (_event, targetPath) => finishRecord(targetPath));
 
   // 取消 / 出错：丢弃半成品文件
   ipcMain.handle('ffgui:recordDiscard', (_event, targetPath) => discardRecord(targetPath));
@@ -1450,18 +1931,33 @@ function registerIpc() {
 // getFfmpegPath 一并导出：main/cdrip.js 与 main/dub.js 都要自行 spawn ffmpeg
 // （修复：此前只导出上面四个，require 侧拿到 undefined，抓轨/配音会 spawn 失败）
 // runFfmpegTask / buildOutputPath：图片格式互转等新任务直接复用 spawn 进度解析与
-// 输出命名避让，避免复制实现；resetCancel / isCancelled 供复用方管理共享取消标记
+// 输出命名避让，避免复制实现；resetCancel / isCancelled 供复用方管理自身任务取消标记。
+// beginFfmpegTask / endFfmpegTask：批量入口（图片互转）从入口到收尾独占任务槽位，
+// 批内多次 runFfmpegTask 传同一个 task，避免逐文件抢锁或被其他任务插入。
+// getCapabilities / clearCapsCache / probeMediaFiles：IPC handler 只做转调，
+// scripts/regression.test.cjs 直接断言并发合并、代际失效与探测并发上限。
 module.exports = {
   registerIpc,
   getCapabilities,
+  clearCapsCache,
+  probeMediaFiles,
   runSingleFileConversion,
   cancelCurrentTask,
   getFfmpegPath,
   runFfmpegTask,
   buildOutputPath,
+  beginFfmpegTask,
+  endFfmpegTask,
   resetCancel,
   isCancelled,
   isTaskRunning,
   isRecording,
   discardOpenRecords,
+  // 录屏写盘 / 收尾 / 重封装内部实现一并导出：IPC handler 只做转调，
+  // scripts/regression.test.cjs 直接断言 open 失败、迟到分块与替换失败回滚
+  startRecord,
+  writeRecordChunk,
+  finishRecord,
+  discardRecord,
+  remuxRecordInPlace,
 };

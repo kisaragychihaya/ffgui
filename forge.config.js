@@ -49,17 +49,20 @@ async function minifyFiles(dir) {
 }
 
 // 精简 Electron 运行时文件（buildPath 为 resources/app，运行时文件在其上两级）
-// 界面仅简体中文：裁剪多余语言 pak（约 45MB/55 个）
+// 界面支持五种语言（zh-CN / zh-TW / en / ja / ko），只保留对应语言 pak，
+// 其余语言（约 45MB/50 个）裁掉
 // dxcompiler/dxil 仅供 WebGPU 使用（应用未用），删除（约 26MB）
 // vk_swiftshader 保留：无 GPU 环境（虚拟机/远程桌面）渲染兜底
 // LICENSES.chromium.html 是 Chromium 的许可证全文，运行时无引用（约 19MB）；
 // 项目自身的 LGPL-3.0 许可证见仓库根 LICENSE，仍随包分发
+const RUNTIME_LOCALES = ['zh-CN', 'zh-TW', 'en-US', 'ja', 'ko'];
 function trimRuntime(buildPath) {
   const root = path.resolve(buildPath, '..', '..');
   const localesDir = path.join(root, 'locales');
   if (fs.existsSync(localesDir)) {
+    const keep = new Set(RUNTIME_LOCALES.map((lng) => `${lng}.pak`));
     for (const f of fs.readdirSync(localesDir)) {
-      if (f.endsWith('.pak') && f !== 'zh-CN.pak' && f !== 'en-US.pak') {
+      if (f.endsWith('.pak') && !keep.has(f)) {
         fs.rmSync(path.join(localesDir, f));
       }
     }

@@ -54,8 +54,15 @@
     subtitle: null,   // { path, duration }，null 表示未添加
     outputDir: null,
     running: false,
-    dragIndex: -1,    // 正在拖动排序的项
+    dragIndex: -1,      // 正在拖动排序的项
+    queueGen: 0,        // 队列代际：清空/开始任务后，在途的文件探测结果作废
+    adding: 0,          // 在途的文件探测批次（开始按钮据此暂不可用）
+    subtitleTicket: 0,  // 字幕探测序号：只有最新请求可以写回字幕槽位
+    subtitleBusy: false,
   };
+
+  // 文件探测按调用顺序串行落地，避免后添加的先入队
+  let addChain = Promise.resolve();
 
   // ---------- 工具 ----------
   function baseName(p) {
@@ -167,7 +174,8 @@
     updateFormatOptions();
     // 有字幕时 1 个音视频文件即可开始（相当于给单文件加字幕）
     const minFiles = state.subtitle ? 1 : 2;
-    els.start.disabled = state.running || state.files.length < minFiles;
+    els.start.disabled = state.running || state.adding > 0 || state.subtitleBusy
+      || state.files.length < minFiles;
   }
 
   // ---------- 字幕（单槽位，作用于合并后的整段视频） ----------
@@ -186,14 +194,28 @@
 
   async function setSubtitle(p) {
     if (!p || state.running) return;
-    const duration = await window.ffgui.probeSubtitle(p);
-    if (!duration) {
-      log(t('merge.errSubtitleRead', { name: baseName(p) }));
-      return;
-    }
-    state.subtitle = { path: p, duration };
-    renderSubtitle();
+    const filePath = String(p);
+    const ticket = ++state.subtitleTicket;
+    state.subtitleBusy = true;
     renderFileList();
+    try {
+      const duration = await window.ffgui.probeSubtitle(filePath);
+      // 期间又选了别的字幕、清空或开始了任务：旧结果一律不写回
+      if (ticket !== state.subtitleTicket || state.running) return;
+      if (!duration) {
+        log(t('merge.errSubtitleRead', { name: baseName(filePath) }));
+        return;
+      }
+      state.subtitle = { path: filePath, duration };
+      renderSubtitle();
+      renderFileList();
+    } finally {
+      // 只有最新请求可以结束加载态；旧请求的 finally 不得提前解禁开始按钮
+      if (ticket === state.subtitleTicket) {
+        state.subtitleBusy = false;
+        renderFileList();
+      }
+    }
   }
 
   // 根据队列内容切换输出格式候选
@@ -212,20 +234,40 @@
   }
 
   // ---------- 添加文件（对话框 / 拖拽） ----------
-  async function addFiles(paths) {
-    const fresh = paths.filter((p) => p && !state.files.some((f) => f.path === p));
-    if (fresh.length === 0) return;
-    const probes = await window.ffgui.probeMedia(fresh);
-    let skipped = 0;
-    for (const p of probes) {
-      if (!p.hasVideo && !p.hasAudio) {
-        skipped++;
-        continue;
-      }
-      state.files.push({ path: p.file, duration: p.duration, hasVideo: p.hasVideo, hasAudio: p.hasAudio });
-    }
-    if (skipped > 0) log(t('merge.logSkippedInvalid', { count: skipped }));
+  function addFiles(paths) {
+    if (!Array.isArray(paths) || paths.length === 0) return Promise.resolve();
+    const gen = state.queueGen;
+    state.adding += 1;
     renderFileList();
+    const task = async () => {
+      try {
+        // 入队前与探测返回后各复核一次：清空/开始任务后旧批次不得再改队列
+        if (gen !== state.queueGen || state.running) return;
+        const fresh = paths.filter((p) => p && !state.files.some((f) => f.path === p));
+        if (fresh.length === 0) return;
+        const probes = await window.ffgui.probeMedia(fresh);
+        if (gen !== state.queueGen || state.running) return;
+        let skipped = 0;
+        for (const p of probes) {
+          if (!p.hasVideo && !p.hasAudio) {
+            skipped++;
+            continue;
+          }
+          if (state.files.some((f) => f.path === p.file)) continue;
+          state.files.push({
+            path: p.file, duration: p.duration, hasVideo: p.hasVideo, hasAudio: p.hasAudio,
+          });
+        }
+        if (skipped > 0) log(t('merge.logSkippedInvalid', { count: skipped }));
+        renderFileList();
+      } finally {
+        state.adding -= 1;
+        renderFileList();
+      }
+    };
+    // 串行执行：后一次添加要等前一次探测落地，最终队列顺序与用户操作顺序一致
+    addChain = addChain.then(task, task);
+    return addChain;
   }
 
   // ---------- 合并流程 ----------
@@ -242,7 +284,7 @@
   }
 
   async function startMerge() {
-    if (state.running) return;
+    if (state.running || state.adding > 0 || state.subtitleBusy) return;
     if (!els.audioTrack.checkValidity()) {
       els.audioTrack.reportValidity();
       return;
@@ -271,6 +313,9 @@
       audioTrack: els.audioTrack.value,
       subtitle: state.subtitle ? { path: state.subtitle.path, mode: els.submode.value } : null,
     };
+    // 任务快照已取，之前发起的添加/字幕探测都不再属于这次任务
+    state.queueGen += 1;
+    state.subtitleTicket += 1;
 
     setRunning(true);
     els.progressBar.style.width = '0%';
@@ -320,14 +365,20 @@
     }
   });
   els.addFiles.addEventListener('click', async () => {
-    await addFiles(await window.ffgui.pickMediaFiles());
+    const paths = await window.ffgui.pickMediaFiles();
+    // 对话框打开期间可能已开始任务：迟到的选择不得再改队列
+    if (state.running) return;
+    await addFiles(paths);
   });
   els.clearFiles.addEventListener('click', () => {
+    // 清空即换代：在途的文件探测返回后直接丢弃
+    state.queueGen += 1;
     state.files = [];
     renderFileList();
   });
   els.pickDir.addEventListener('click', async () => {
     const dir = await window.ffgui.pickDirectory();
+    if (state.running) return;
     if (dir) {
       state.outputDir = dir;
       els.outdir.value = dir;
@@ -339,10 +390,15 @@
     els.status.textContent = t('merge.statusCancelling');
   });
   els.pickSubtitle.addEventListener('click', async () => {
-    await setSubtitle(await window.ffgui.pickSubtitle());
+    const p = await window.ffgui.pickSubtitle();
+    if (state.running) return;
+    await setSubtitle(p);
   });
   els.clearSubtitle.addEventListener('click', () => {
     if (state.running) return;
+    // 清空后旧的解析结果不得再把字幕塞回来
+    state.subtitleTicket += 1;
+    state.subtitleBusy = false;
     state.subtitle = null;
     renderSubtitle();
     renderFileList();

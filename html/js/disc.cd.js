@@ -221,7 +221,21 @@
     running: false,
     jobId: null,
     loadTicket: 0,     // 探测序号：忽略过期回调
+    lookupTicket: 0,   // MusicBrainz 查询/填充序号：换盘、重新探测、开始任务使其失效
+    lookingUp: false,  // 查询或填充进行中（按钮据此禁用）
   };
+
+  // 换盘/重新探测/开始任务：在途的查询与填充结果一律作废
+  function invalidateLookup() {
+    state.lookupTicket += 1;
+    state.lookingUp = false;
+  }
+
+  // 回调是否仍属于当前这张盘与当前这一次请求
+  function lookupCurrent(ticket, disc) {
+    return ticket === state.lookupTicket && state.disc === disc
+      && !state.running && !state.probing;
+  }
 
   // 主进程错误码 -> 白话文案；映射不中就原样显示（错误码本身不翻译）
   const CD_ERROR_KEYS = {
@@ -319,6 +333,7 @@
   }
 
   function resetDisc() {
+    invalidateLookup();
     state.disc = null;
     state.tracks = [];
     state.releases = [];
@@ -345,6 +360,8 @@
       return;
     }
     if (state.disc && !window.confirm(t('cd.confirmDiscard'))) return;
+    // 重新探测会让旧盘的一切查询/填充结果失去意义
+    invalidateLookup();
     const ticket = ++state.loadTicket;
     state.probing = true;
     updateButtons();
@@ -489,12 +506,17 @@
 
   // ---------- MusicBrainz ----------
   async function lookupAlbum() {
-    if (!state.disc || !state.disc.toc) return;
-    els.lookup.disabled = true;
+    const disc = state.disc;
+    if (!disc || !disc.toc || state.running || state.probing) return;
+    const toc = disc.toc;
+    const ticket = ++state.lookupTicket;
+    state.lookingUp = true;
+    updateButtons();
     setStatus(t('cd.statusLookingUp'));
     log(t('cd.logLookupStart'));
     try {
-      const res = await window.ffgui.cdLookup(state.disc.toc);
+      const res = await window.ffgui.cdLookup(toc);
+      if (!lookupCurrent(ticket, disc)) return;
       const releases = normalizeReleases(res && res.releases);
       state.releases = releases;
       renderReleases(releases);
@@ -506,12 +528,16 @@
         log(t('cd.logLookupDone', { count: releases.length }));
       }
     } catch (err) {
+      if (!lookupCurrent(ticket, disc)) return;
       // 联网失败不该阻塞抓轨：保留手动填写路径，只把原因写进日志
       setStatus(t('cd.statusLookupFailed'));
       log(t('cd.logLookupFailed', { error: errText(err) }));
     } finally {
-      els.lookup.disabled = false;
-      updateButtons();
+      // 换盘/新请求已经把序号推进时，旧请求不得解禁新请求的按钮
+      if (ticket === state.lookupTicket) {
+        state.lookingUp = false;
+        updateButtons();
+      }
     }
   }
 
@@ -556,7 +582,10 @@
       use.type = 'button';
       use.className = 'btn';
       use.textContent = t('cd.btnUseRelease');
-      use.addEventListener('click', () => { useRelease(release); });
+      use.addEventListener('click', () => {
+        if (state.running || state.probing || state.lookingUp) return;
+        useRelease(release);
+      });
 
       item.append(head, detail, use);
       list.appendChild(item);
@@ -565,10 +594,17 @@
   }
 
   async function useRelease(release) {
-    els.lookup.disabled = true;
+    const disc = state.disc;
+    if (!disc || state.running || state.probing) return;
+    if (!release || typeof release.id !== 'string' || !release.id) return;
+    const ticket = ++state.lookupTicket;
+    state.lookingUp = true;
+    updateButtons();
     setStatus(t('cd.statusFetchingRelease'));
     try {
       const detail = await window.ffgui.cdReleaseTracks(release.id);
+      // 等结果期间可能已换盘/重新探测/开始任务：这份结果不再属于当前界面
+      if (!lookupCurrent(ticket, disc)) return;
       els.album.value = detail.title || '';
       els.albumArtist.value = detail.artist || '';
       els.artist.value = detail.artist || '';
@@ -586,11 +622,14 @@
       log(t('cd.logReleaseApplied', { title: detail.title || release.id }));
       updateButtons();
     } catch (err) {
+      if (!lookupCurrent(ticket, disc)) return;
       setStatus(t('cd.statusReleaseFailed'));
       log(t('cd.logReleaseFailed', { error: errText(err) }));
     } finally {
-      els.lookup.disabled = false;
-      updateButtons();
+      if (ticket === state.lookupTicket) {
+        state.lookingUp = false;
+        updateButtons();
+      }
     }
   }
 
@@ -647,7 +686,7 @@
     els.refreshDrives.disabled = state.probing || state.running;
     els.selDrive.disabled = state.probing || state.running
       || !state.drivesSupported || state.drives.length === 0;
-    els.lookup.disabled = state.running || state.probing || !state.disc;
+    els.lookup.disabled = state.running || state.probing || state.lookingUp || !state.disc;
     els.compression.disabled = state.running;
     els.paranoia.disabled = state.running;
     els.pickDir.disabled = state.running;
@@ -675,6 +714,8 @@
       return;
     }
     const job = currentJob();
+    // 开始抓轨后不再接受旧的查询/填充结果修改表单与曲目
+    invalidateLookup();
     state.running = true;
     state.jobId = `cd-${Date.now()}`;
     for (const entry of state.tracks) setTrackState(entry, '', null);

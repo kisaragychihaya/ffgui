@@ -1,14 +1,16 @@
 'use strict';
 
 // 图片格式互转主进程模块：逐文件调用内置 ffmpeg，复用 main/ffmpeg.js 的
-// runFfmpegTask（spawn / -progress 解析 / 取消清理）与 buildOutputPath（输出命名避让），
-// 因此也共用 cancelCurrentTask 的取消标记，取消转换同样能中止图片任务。
+// runFfmpegTask（spawn / -progress 解析 / 取消清理）与 buildOutputPath（输出命名避让）。
+// 批量入口通过 beginFfmpegTask/endFfmpegTask 整批独占 ffmpeg 任务槽位，
+// 批内每个文件复用同一 task；取消转换仍走 cancelCurrentTask，只作用于该任务。
 // 内置 ffmpeg 支持 webp/jpg/png/ico/bmp/gif/tif/tga 八种格式的编解码与封装。
 
 const path = require('path');
 const { t } = require('./i18n');
 const {
   runFfmpegTask, buildOutputPath, cancelCurrentTask, resetCancel, isCancelled,
+  beginFfmpegTask, endFfmpegTask,
 } = require('./ffmpeg');
 
 const IMAGE_FORMATS = new Set(['webp', 'jpg', 'png', 'ico', 'bmp', 'gif', 'tif', 'tga']);
@@ -60,11 +62,10 @@ function pathKey(file) {
 }
 
 // 批量转换：输出名沿用 buildOutputPath，进度/错误事件走独立频道。
-// 返回 { total, done, cancelled }；取消标记由 ffmpeg.js 模块共享，从任务结果推断。
+// 整批从入口到收尾独占 ffmpeg 任务槽位，批内每个文件复用同一 task；
+// 返回 { total, done, cancelled }，取消标记由任务对象持有。
 async function runImgconv(sender, job) {
   const inputs = Array.isArray(job && job.inputs) ? job.inputs : [];
-  // 连续两次任务不能被上一轮的取消标记污染
-  resetCancel();
   const send = (evt) => {
     if (!sender.isDestroyed()) sender.send('ffgui:imgconv-event', evt);
   };
@@ -74,46 +75,60 @@ async function runImgconv(sender, job) {
     return { total: 0, done: 0, cancelled: false };
   }
 
-  // 任务级参数先校验一次，避免每个文件都重复报同一个格式/画质错误
-  try {
-    buildImageArgs(job, inputs[0], '');
-  } catch (err) {
-    send({ type: 'file-error', index: 0, input: inputs[0], error: err.message });
-    return { total: inputs.length, done: 0, cancelled: false };
+  const task = beginFfmpegTask('图片转换');
+  if (!task) {
+    send({ type: 'file-error', index: 0, input: inputs[0], error: t('main.err.taskBusy') });
+    return { total: inputs.length, done: 0, cancelled: false, busy: true };
   }
 
-  const reserved = new Set(inputs.map(pathKey));
-  const outputs = inputs.map((input) => buildOutputPath(input, job.outputDir, job.format, reserved));
-  console.log(`[ffgui] 开始图片转换：共 ${inputs.length} 个文件 → ${job.format}`);
-  const results = [];
-  for (let i = 0; i < inputs.length; i++) {
-    // 与 ffmpeg.js 的 runJob 一致：文件间隙检查取消标记，取消后不再起新进程
-    if (isCancelled()) break;
-    const input = inputs[i];
-    let args;
+  try {
+    // 连续两次任务不能被上一轮的取消标记污染（只重置本任务）
+    resetCancel(task);
+
+    // 任务级参数先校验一次，避免每个文件都重复报同一个格式/画质错误
     try {
-      args = buildImageArgs(job, input, outputs[i]);
+      buildImageArgs(job, inputs[0], '');
     } catch (err) {
-      send({ type: 'file-error', index: i, input, error: err.message });
-      results.push({ ok: false });
-      continue;
+      send({ type: 'file-error', index: 0, input: inputs[0], error: err.message });
+      return { total: inputs.length, done: 0, cancelled: false };
     }
-    const result = await runFfmpegTask({
-      args,
-      index: i,
-      label: input,
-      output: outputs[i],
-      // 图片无时长，进度百分比恒为 0，仅用 file-start/file-done/file-error 表示状态
-      getDuration: () => 0,
-      send,
-      taskName: '图片转换',
-    });
-    results.push(result);
-    if (result.cancelled) break;
+
+    const reserved = new Set(inputs.map(pathKey));
+    const outputs = inputs.map((input) => buildOutputPath(input, job.outputDir, job.format, reserved));
+    console.log(`[ffgui] 开始图片转换：共 ${inputs.length} 个文件 → ${job.format}`);
+    const results = [];
+    for (let i = 0; i < inputs.length; i++) {
+      // 与 ffmpeg.js 的 runJob 一致：文件间隙检查取消标记，取消后不再起新进程
+      if (isCancelled(task)) break;
+      const input = inputs[i];
+      let args;
+      try {
+        args = buildImageArgs(job, input, outputs[i]);
+      } catch (err) {
+        send({ type: 'file-error', index: i, input, error: err.message });
+        results.push({ ok: false });
+        continue;
+      }
+      const result = await runFfmpegTask({
+        task,
+        args,
+        index: i,
+        label: input,
+        output: outputs[i],
+        // 图片无时长，进度百分比恒为 0，仅用 file-start/file-done/file-error 表示状态
+        getDuration: () => 0,
+        send,
+        taskName: '图片转换',
+      });
+      results.push(result);
+      if (result.cancelled) break;
+    }
+    const done = results.filter((r) => r && r.ok).length;
+    const cancelled = results.some((r) => r && r.cancelled);
+    return { total: inputs.length, done, cancelled };
+  } finally {
+    endFfmpegTask(task);
   }
-  const done = results.filter((r) => r && r.ok).length;
-  const cancelled = results.some((r) => r && r.cancelled);
-  return { total: inputs.length, done, cancelled };
 }
 
 function registerImgconvIpc() {

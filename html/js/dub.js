@@ -269,6 +269,8 @@
     output: null,
     statusKey: null,       // 当前状态行（供语言切换重刷）
     statusVars: null,
+    subtitleTicket: 0,     // 字幕解析序号：只有最新请求可以写 cues / 状态 / busy
+    statusTicket: 0,       // 引擎状态序号：迟到的旧快照不得覆盖新的下载状态
   };
 
   // 主进程错误码 -> 白话文案（与 main/dub.js 的 dubError code 一一对应）；
@@ -431,8 +433,11 @@
   }
 
   async function setSubtitle(filePath) {
-    if (!filePath) return;
-    state.subtitle = String(filePath);
+    if (!filePath || state.running) return;
+    // 局部保存本次路径：解析期间 state.subtitle 可能已被下一次选择替换
+    const localPath = String(filePath);
+    const ticket = ++state.subtitleTicket;
+    state.subtitle = localPath;
     state.cues = [];
     state.subtitleDurationMs = 0;
     state.busy = true;
@@ -440,14 +445,15 @@
     setStatus('dub.statusParsing');
     updateButtons();
     try {
-      const res = await window.ffgui.dubParseSubtitle(state.subtitle);
+      const res = await window.ffgui.dubParseSubtitle(localPath);
+      if (ticket !== state.subtitleTicket || state.running) return;
       state.cues = normalizeCues(res && res.cues);
       state.subtitleDurationMs = Number.isFinite(Number(res && res.durationMs))
         ? Number(res.durationMs)
         : 0;
       if (state.cues.length === 0) {
         setStatus('dub.errNoCues');
-        log(t('dub.logParseEmpty', { file: baseName(state.subtitle) }), 'error');
+        log(t('dub.logParseEmpty', { file: baseName(localPath) }), 'error');
       } else {
         setStatus('dub.statusParsed', { count: state.cues.length });
         log(t('dub.logParseDone', {
@@ -456,21 +462,28 @@
         }));
       }
     } catch (err) {
+      if (ticket !== state.subtitleTicket || state.running) return;
       state.cues = [];
       state.subtitleDurationMs = 0;
       setStatus('dub.statusParseFailed');
       log(t('dub.logParseFailed', { error: errText(err) }), 'error');
     } finally {
-      state.busy = false;
-      renderSource();
-      updateButtons();
+      // 旧请求的 finally 不得把仍在解析中的新请求提前置为空闲
+      if (ticket === state.subtitleTicket) {
+        state.busy = false;
+        renderSource();
+        updateButtons();
+      }
     }
   }
 
   // ---------- 引擎与模型 ----------
   async function loadStatus() {
+    const ticket = ++state.statusTicket;
     try {
       const res = await window.ffgui.dubStatus();
+      // 下载开始/结束会重复触发 loadStatus，旧快照晚到不得覆盖新的下载状态
+      if (ticket !== state.statusTicket) return;
       state.status = res && typeof res === 'object' ? res : {};
       state.statusError = null;
       const dl = state.status.downloading;
@@ -482,14 +495,17 @@
         };
       }
     } catch (err) {
+      if (ticket !== state.statusTicket) return;
       state.status = null;
       state.statusError = errText(err);
     } finally {
-      state.statusLoaded = true;
-      renderEngine();
-      // 说话人列表随状态下发，状态到了（或变了）再重绘一次下拉
-      renderSpeakers();
-      updateButtons();
+      if (ticket === state.statusTicket) {
+        state.statusLoaded = true;
+        renderEngine();
+        // 说话人列表随状态下发，状态到了（或变了）再重绘一次下拉
+        renderSpeakers();
+        updateButtons();
+      }
     }
   }
 
@@ -929,14 +945,16 @@
   });
 
   els.pickVideo.addEventListener('click', async () => {
-    if (state.running) return;
+    if (state.running || state.busy) return;
     const filePath = await window.ffgui.dubPickVideo();
-    if (filePath) setVideo(filePath);
+    if (!filePath || state.running || state.busy) return;
+    setVideo(filePath);
   });
   els.pickSubtitle.addEventListener('click', async () => {
-    if (state.running) return;
+    if (state.running || state.busy) return;
     const filePath = await window.ffgui.pickSubtitle();
-    if (filePath) await setSubtitle(filePath);
+    if (!filePath || state.running || state.busy) return;
+    await setSubtitle(filePath);
   });
 
   els.download.addEventListener('click', async () => {
@@ -985,7 +1003,7 @@
 
   els.sourcePanel.addEventListener('dragover', (e) => {
     e.preventDefault();
-    if (!state.running) els.sourcePanel.classList.add('drag-over');
+    if (!state.running && !state.busy) els.sourcePanel.classList.add('drag-over');
   });
   els.sourcePanel.addEventListener('dragleave', (e) => {
     if (!els.sourcePanel.contains(e.relatedTarget)) {
@@ -995,9 +1013,11 @@
   els.sourcePanel.addEventListener('drop', async (e) => {
     e.preventDefault();
     els.sourcePanel.classList.remove('drag-over');
-    if (state.running) return;
+    // 与「选择视频 / 选择字幕」按钮一致：任务中与字幕解析中都拒绝拖放
+    if (state.running || state.busy) return;
     let handled = false;
     for (const file of e.dataTransfer.files) {
+      if (state.running || state.busy) break;
       const filePath = window.ffgui.getPathForFile(file);
       if (!filePath) continue;
       if (isSubtitlePath(filePath)) {

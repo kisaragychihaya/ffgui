@@ -1104,6 +1104,8 @@ function createDubService(options = {}) {
       throw dubError('FFGUI_DUB_NO_MODEL', t('main.dub.errNoModel'), { dir: modelsDir });
     }
     const port = await findFreePort();
+    // 端口分配期间被取消：不再拉起引擎，由调用方按取消收尾
+    if (shouldStop && shouldStop()) return null;
     if (!port) throw dubError('FFGUI_DUB_ENGINE', t('main.dub.errEnginePort'));
     const args = [
       '--model', variantInfo.talker,
@@ -1138,16 +1140,24 @@ function createDubService(options = {}) {
     if (child.stderr && typeof child.stderr.on === 'function') child.stderr.on('data', onStderr);
     if (child.stdout && typeof child.stdout.on === 'function') child.stdout.on('data', () => {});
     child.on('exit', (code, signal) => {
-      engine.exited = true;
-      engine.ready = false;
-      if (engine.child === child) engine.child = null;
+      // 已被替换或主动 kill 的旧引擎退出，不能把标记盖到当前任务/新引擎上
+      const wasCurrent = engine.child === child;
+      if (wasCurrent) {
+        engine.child = null;
+        engine.exited = true;
+        engine.ready = false;
+      }
       console.log(`[ffgui] tts-server 退出 code=${code} signal=${signal}`);
-      if (activeJob && !activeJob.cancelRequested) activeJob.engineExited = true;
+      if (wasCurrent && activeJob && !activeJob.cancelRequested) activeJob.engineExited = true;
     });
     child.on('error', (err) => {
-      engine.exited = true;
-      engine.ready = false;
-      if (activeJob) activeJob.engineExited = true;
+      const wasCurrent = engine.child === child;
+      if (wasCurrent) {
+        engine.child = null;
+        engine.exited = true;
+        engine.ready = false;
+      }
+      if (wasCurrent && activeJob) activeJob.engineExited = true;
       console.log(`[ffgui] tts-server 启动失败: ${err && err.message ? err.message : err}`);
     });
 
@@ -1159,6 +1169,8 @@ function createDubService(options = {}) {
         `${t('main.dub.errEngineStart')}\n${tail}`, { tail });
     }
     engine.ready = true;
+    // 上一个引擎在本次预检期间自然退出留下的标记不能带到新引擎上
+    if (activeJob) activeJob.engineExited = false;
     // /v1/models 报告的 model id 即 --alias，用来在界面上显示引擎版本
     try {
       const res = await httpRequest({ port, pathName: '/v1/models', timeoutMs: 3000 });
@@ -1358,7 +1370,8 @@ function createDubService(options = {}) {
   }
 
   // 探测视频：时长与音频流数量（attached pic 封面不算音频流）
-  function probeVideo(file) {
+  // control 可选：传入时把探测子进程挂到 control.child，取消时可直接中止
+  function probeVideo(file, control) {
     return new Promise((resolve) => {
       const bin = getFfmpegPath();
       if (!bin) {
@@ -1382,9 +1395,12 @@ function createDubService(options = {}) {
       let finished = false;
       child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
       child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+      if (control) control.child = child;
       const done = () => {
         if (finished) return;
         finished = true;
+        // 只清自己的句柄，避免误清随后启动的 ffmpeg 子进程
+        if (control && control.child === child) control.child = null;
         const text = `${stderr}\n${stdout}`;
         const duration = text.match(/Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)/);
         const durationMs = duration
@@ -1400,6 +1416,7 @@ function createDubService(options = {}) {
       child.on('error', (err) => {
         if (finished) return;
         finished = true;
+        if (control && control.child === child) control.child = null;
         resolve({
           ok: false,
           error: err && err.message ? err.message : String(err),
@@ -2059,9 +2076,18 @@ function createDubService(options = {}) {
     return activeJob !== null;
   }
 
-  // 关闭窗口时取消活动任务：沿用 cancel 的语义，只做转调
+  // taskgate 的忙碌口径：配音任务或模型下载任一进行中都算忙（下载也要走退出清理）
+  function isBusy() {
+    return activeJob !== null || downloadState !== null;
+  }
+
+  // 关闭窗口时取消活动任务：配音沿用 cancel 的语义，模型下载同时中止；
+  // aria2 的 .partial/控制文件由 cancelDownload 保留，供下次续传
   function cancelActive() {
-    return activeJob ? cancel(activeJob.id) : false;
+    let cancelled = false;
+    if (activeJob) cancelled = cancel(activeJob.id) || cancelled;
+    if (downloadState) cancelled = cancelDownload() || cancelled;
+    return cancelled;
   }
 
   async function start(sender, job) {
@@ -2069,47 +2095,65 @@ function createDubService(options = {}) {
     if (downloadState) throw dubError('FFGUI_DUB_BUSY', t('main.dub.errBusyDownload'));
     const normalized = validateDubJob(job);
 
-    const video = await probeVideo(normalized.video);
-    if (!video.ok) {
-      throw dubError('FFGUI_DUB_VIDEO', t('main.dub.errVideoProbe', {
-        path: normalized.video,
-        reason: video.error || '',
-      }), { path: normalized.video });
-    }
-    if (!(video.durationMs > 0)) {
-      throw dubError('FFGUI_DUB_VIDEO', t('main.dub.errVideoDuration', { path: normalized.video }));
-    }
-    // 字幕在主进程重新解析：不信任渲染层传回的条目
-    const cues = await readSubtitle(normalized.subtitle);
-    if (cues.length === 0) {
-      throw dubError('FFGUI_DUB_NO_CUES', t('main.dub.errNoCues'));
-    }
-    if (!userDataDir) {
-      throw dubError('FFGUI_DUB_FAILED', t('main.dub.errNoUserData'));
-    }
-
-    const ext = resolveContainerExt(normalized.container, normalized.video);
-    const videoPath = path.resolve(normalized.video);
-    const base = path.basename(videoPath, path.extname(videoPath));
-    const reserved = new Set([pathKey(videoPath), pathKey(path.resolve(normalized.subtitle))]);
-    const outPath = uniqueOutputPath(
-      path.join(path.dirname(videoPath), `${base}_dub.${ext}`), reserved, fsImpl);
-
+    // 同步占用活动任务槽位：预检（视频探测/字幕解析）也属于任务本身。
+    // 否则两个并发 start 都能通过上面的检查，随后各自覆盖 activeJob，共享
+    // 常驻引擎与缓存，取消和清理会互相踩；taskgate 也会在这段时间误判空闲。
     const state = {
       id: normalized.id,
       job: normalized,
       sender,
+      phase: 'preflight',
       cancelRequested: false,
       control: {},
       abort: new AbortController(),
       engineExited: false,
     };
     activeJob = state;
+
     const emit = (event) => emitTo(sender, event);
-    const cacheDir = path.join(cacheRoot, state.id);
+    const cacheDir = userDataDir ? path.join(cacheRoot, state.id) : '';
+    let cues = null;
+    let outPath = null;
     let completed = false;
 
+    // 预检期取消：不启动引擎、不合成，返回/事件契约与运行期取消一致
+    const cancelledResult = () => {
+      emit({ jobId: state.id, type: 'done', output: null, cancelled: true });
+      return { output: null, cancelled: true, cues: cues ? cues.length : 0 };
+    };
+
     try {
+      // 探测子进程挂在 control.child 上，cancel 时立即中止
+      const video = await probeVideo(normalized.video, state.control);
+      // 取消优先于探测结果：被中止的探测拿不到完整 stderr，不能据此报错
+      if (state.cancelRequested) return cancelledResult();
+      if (!video.ok) {
+        throw dubError('FFGUI_DUB_VIDEO', t('main.dub.errVideoProbe', {
+          path: normalized.video,
+          reason: video.error || '',
+        }), { path: normalized.video });
+      }
+      if (!(video.durationMs > 0)) {
+        throw dubError('FFGUI_DUB_VIDEO', t('main.dub.errVideoDuration', { path: normalized.video }));
+      }
+      // 字幕在主进程重新解析：不信任渲染层传回的条目
+      cues = await readSubtitle(normalized.subtitle);
+      if (state.cancelRequested) return cancelledResult();
+      if (cues.length === 0) {
+        throw dubError('FFGUI_DUB_NO_CUES', t('main.dub.errNoCues'));
+      }
+      if (!userDataDir) {
+        throw dubError('FFGUI_DUB_FAILED', t('main.dub.errNoUserData'));
+      }
+
+      const ext = resolveContainerExt(normalized.container, normalized.video);
+      const videoPath = path.resolve(normalized.video);
+      const base = path.basename(videoPath, path.extname(videoPath));
+      const reserved = new Set([pathKey(videoPath), pathKey(path.resolve(normalized.subtitle))]);
+      outPath = uniqueOutputPath(
+        path.join(path.dirname(videoPath), `${base}_dub.${ext}`), reserved, fsImpl);
+      state.phase = 'run';
+
       emit({ jobId: state.id, type: 'start', total: cues.length, output: outPath });
       fsImpl.mkdirSync(cacheDir, { recursive: true });
 
@@ -2244,6 +2288,9 @@ function createDubService(options = {}) {
       emit({ jobId: state.id, type: 'done', output: outPath, cancelled: false });
       return { output: outPath, cancelled: false, cues: cues.length };
     } catch (err) {
+      // 预检失败沿用抛错契约（IPC 直接 reject，由渲染层记日志），
+      // 只有执行期的失败才转成 file-error/done 事件与返回值
+      if (state.phase === 'preflight') throw err;
       // 半成品不留给用户：输出是本次新分配的名字，直接删掉
       if (!completed) safeUnlink(outPath);
       const cancelled = state.cancelRequested;
@@ -2271,13 +2318,17 @@ function createDubService(options = {}) {
         },
       };
     } finally {
+      state.phase = 'done';
       state.control.child = null;
-      // 缓存目录（逐条 WAV + 组装音轨）用完即清，取消也清
-      try {
-        fsImpl.rmSync(cacheDir, { recursive: true, force: true });
-      } catch (err) {
-        console.log(`[ffgui] 清理配音缓存失败: ${cacheDir} (${err && err.message ? err.message : err})`);
+      // 缓存目录（逐条 WAV + 组装音轨）用完即清：成功、失败、取消、预检中断都清
+      if (cacheDir) {
+        try {
+          fsImpl.rmSync(cacheDir, { recursive: true, force: true });
+        } catch (err) {
+          console.log(`[ffgui] 清理配音缓存失败: ${cacheDir} (${err && err.message ? err.message : err})`);
+        }
       }
+      // 只释放自己占用的槽位：迟到的收尾不能清掉后来者的任务
       if (activeJob === state) activeJob = null;
     }
   }
@@ -2296,6 +2347,7 @@ function createDubService(options = {}) {
     start,
     cancel,
     isRunning,
+    isBusy,
     cancelActive,
     dispose,
   };
@@ -2306,6 +2358,11 @@ let registeredService = null;
 
 function isRunning() {
   return Boolean(registeredService && registeredService.isRunning());
+}
+
+// 下载中也要让 taskgate 看到忙碌（关闭窗口走同一套取消/等待清理）
+function isBusy() {
+  return Boolean(registeredService && registeredService.isBusy());
 }
 
 function cancelActive() {
@@ -2367,6 +2424,7 @@ module.exports = {
   createDubService,
   registerDubIpc,
   isRunning,
+  isBusy,
   cancelActive,
   // 纯函数（供渲染层复用与单测）
   parseSubtitleCues,

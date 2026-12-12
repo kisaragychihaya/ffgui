@@ -732,6 +732,7 @@
       "captureFrameFailed": "抓帧失败，请检查该时间点是否存在画面",
       "recordBusy": "该输出文件已在录制中，请先停止后再开始",
       "recordStreamMissing": "录制输出流不存在（录制已结束或未开始）",
+      "taskBusy": "已有 FFmpeg 任务正在运行，请等待当前任务结束或先取消",
       "imgconvFormat": "不支持的图片格式",
       "imgconvQuality": "非法的质量档位",
       "imgconvNoInput": "没有可转换的图片文件"

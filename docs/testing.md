@@ -5,8 +5,9 @@
 ## 测试方式
 
 `npm test` 跑 `scripts/regression.test.cjs` + `scripts/i18n.test.cjs` + `scripts/cdrip.test.cjs`
-+ `scripts/cd-ui.test.cjs` + `scripts/dub.test.cjs` + `scripts/imgconv.test.cjs`
-+ `scripts/updater.test.cjs` + `scripts/build-delta.test.cjs`，生成独立
++ `scripts/cd-ui.test.cjs` + `scripts/record-ui.test.cjs` + `scripts/merge-ui.test.cjs`
++ `scripts/dub.test.cjs` + `scripts/dub-ui.test.cjs` + `scripts/imgconv.test.cjs`
++ `scripts/updater.test.cjs` + `scripts/build-delta.test.cjs` + `scripts/taskgate.test.cjs`，生成独立
 临时媒体并自动清理；字幕配音（dub）的专项测试是 `scripts/dub.test.cjs`（主进程：引擎路径解析、
 ffmpeg 命令组装、字幕条目解析与时间轴
 换算、模型下载的 https/aria2 两条路径与内置 aria2c 路径解析——aria2 用注入的假 spawn，
@@ -26,9 +27,19 @@ Vivian，服务层再验一次非法说话人不报错照常配音）；服务�
 （keepSubtitle=false 时附件仍带），MP4 明确不带 `0:t?` / `-c:t`（MP4 无附件概念，硬 map 会
 让 muxer 报 codec not currently supported in container），
 validateDubJob 的 mix（只认布尔 true）/ mixVolumeDb（越界钳制到 -30~+12、非数值回 0），服务层
-再验混音成功（回探期望 1 条）与回探到 2 条时报 FFGUI_DUB_MUX；dub 页的纯逻辑 UI 测试文件
-（`scripts/dub-ui.test.cjs`，仿 `cd-ui.test.cjs` 注入真实 `locales/zh-CN.json`）尚未建立，
-新增后要一并加进 `package.json` 的 `npm test`；
+再验混音成功（回探期望 1 条）与回探到 2 条时报 FFGUI_DUB_MUX；并发锁另有专项：探测按
+`probeDelayMs` 延迟、第一个任务停在预检窗口时，第二个 `start` 必须报 FFGUI_DUB_BUSY，
+预检期 `cancel` 必须 kill 探测子进程、不启动引擎/合成，以 `done(cancelled)` 收尾并释放槽位；
+测试桩的 `child.kill` 会补发 `close`（真实子进程行为），因为探测只监听 `close`；dub 页的渲染层
+专项 `scripts/dub-ui.test.cjs` 用 vm 截取 `setSubtitle` / `loadStatus` 并注入真实
+`locales/zh-CN.json`，覆盖字幕 A/B 乱序与重复状态查询的旧快照；
+渲染层异步竞态测试（`record-ui.test.cjs`、`merge-ui.test.cjs`、`dub-ui.test.cjs`，以及
+`cd-ui.test.cjs` 末尾的 CD 竞态用例）共用 `scripts/ui-test-utils.cjs`：按函数名从页面 IIFE
+截取实现，在 vm 上下文注入 `state` / `els` / `window.ffgui`，用 deferred Promise 控制
+getUserMedia、getDisplayMedia、文件/字幕探测与 MusicBrainz 查询的返回时机。覆盖录屏取消
+麦克风后迟到流全部 stop、来源采集防重入与 starting/recording 时迟到流关闭，合并页 clear/start
+后旧 probe 不入队、多次添加按调用顺序落地、字幕 A/B 乱序，配音字幕与 loadStatus 竞态，CD 换盘/
+新查询/重新探测后迟到的 release 与 lookup。该工具只是测试辅助，不单独列入 `npm test`；
 侧车/页面专项用
 `node --test scripts/disc.test.cjs scripts/disc-sidecar.test.cjs scripts/disc-ui.test.cjs`，
 Rust 侧车 `cd native/ffgui-disc && cargo test --locked`。`disc-ui.test.cjs` 用 vm 抽取
@@ -40,7 +51,8 @@ Rust 侧车 `cd native/ffgui-disc && cargo test --locked`。`disc-ui.test.cjs` �
 `cdrip.test.cjs` 还需把 `'./ffmpeg'` 映射到返回假路径的桩，并 mock
 `child_process.spawn`（否则测试会去调真实 ffmpeg / 光驱）；
 `imgconv.test.cjs` 同样用 vm 加载 `main/imgconv.js`，注入假 `./i18n`（记录主进程词典键）、
-假 `./ffmpeg`（runFfmpegTask / buildOutputPath / 取消标记桩）、假 electron（收集
+假 `./ffmpeg`（runFfmpegTask / buildOutputPath / beginFfmpegTask / endFfmpegTask / 取消标记桩）、
+假 electron（收集
 ipcMain.handle 与文件对话框）和假 `child_process.spawn`，断言八种格式的编码器、
 画质档、`-frames:v 1` / `-n` / `-progress pipe:1` / 输出路径、-update 与 ico 缩放参数，
 并覆盖批量任务、取消、IPC 注册；最后一个用例用 `FFMPEG` 或 `bin/ffmpeg.exe` 实跑
@@ -52,10 +64,40 @@ semver 比较、delta 适用性（fromVersion / arch / packageSha256 / 源文件
 sha256 失败重试与最终 `FFGUI_UPDATE_VERIFY`、4 小时自动检查限频、启动清理（保留
 `pending.json` 指向的包、删其余旧包/半成品）、apply 的 `FFGUI_UPDATE_BUSY` /
 `FFGUI_UPDATE_SPAWN` 与状态事件 payload 契约（state 取值集合、apply delta|full、
-progress 0..1）。增量包生成（`build-delta.test.cjs`）同样 vm 加载并 mock `spawnSync`：
+progress 0..1）。下载响应体的空闲看门狗用注入的假 `setTimeout`（可手动触发 60s 超时，不真等）
+验证：响应头后挂起只推一次 `FFGUI_UPDATE_NETWORK`、响应体被销毁、`activeDownload` 清理后
+再次检查能重下成功，收到数据会重置计时且成功路径不留定时器；另断言全量包兜底按目标架构
+选包（x64 不选 arm64、只有异架构时不下载）。增量包生成（`build-delta.test.cjs`）同样 vm
+加载并 mock `spawnSync`：
 `scanDiff` 差异分类、`assignPatchNames` basename 冲突改名、`renderDeltaNsh` 顺序与 `$`
 转义、xdelta3 不可用或回放哈希不一致时回退 copy、补丁成功时的 manifest 与 payload 布局；
 不依赖真实 xdelta3 与 makensis。
+能力探测与有界并发回归也在 `regression.test.cjs`（vm + 假 `execFile`，不依赖真实 ffmpeg）：
+并发 `getCapabilities` 只完整探测一次（四条查询各一次、硬件试编码一轮），之后命中缓存只跑
+`-version` 校验；`clearCapsCache` 之后旧探测仍返回给原调用者但不写缓存、下一次调用重新探测；
+试编码的完成顺序与 `-encoders` 顺序相反时峰值并发仍 ≤ 2、`broken` 落在正确的编码器上；
+`probeMediaFiles`（合并与 `ffgui:probeMedia` 共用）9 个输入峰值并发 ≤ 4 且结果按输入顺序；
+缓存 rename 失败时删掉临时文件，调用方仍拿到探测结果。
+录屏写盘/重封装回归写在 `regression.test.cjs` 末尾，用 vm 加载 `main/ffmpeg.js` 并注入
+假 fs / 假写流 / 假 `execFile`：`recordStart` 只有 'open' 成功才 resolve(true)（open 前
+`isRecording()` 已为 true、open 失败移出登记且不冒未捕获 error）、open 途中 `recordDiscard`
+不残留空文件、写盘报错后迟到分块与 finish 都安全、`recordFinish` 在 error+end 与
+end+迟到 error 两种顺序下都只收尾/重封装一次、重封装产物完整时替换原文件、直接 rename
+失败回退备份流程仍能换入、替换彻底失败时原文件内容不变且临时/备份都清理、存在残留
+`.ffgui-backup` 时放弃替换且原文件与备份都不动。生命周期另有两项：`recordDiscard` 在写流
+'close' 未落地前 `isRecording()` 仍为 true 且 Promise 不 resolve，close 后文件删除、登记释放，
+迟到 error 不重复 unlink；`recordFinish` 在 end 回调与 remux 都被挂住时 `isRecording()` 仍为
+true、第二次 finish 返回同一 Promise、finishing 后写分块被拒、`discardRecord` /
+`discardOpenRecords` 只等保存完成而不删文件，完成后登记释放且文件保留。
+退出等待（`taskgate.test.cjs`）用 vm 加载 `main/taskgate.js`，四个任务模块全用桩（不 require
+真实 electron/ffmpeg、不退出应用）：验证 `waitIdle` 空闲即返回、`shutdown` 取消后轮询到
+任务真正落地才 resolve、任务拒绝释放时按 `timeoutMs` 超时放行、并发 shutdown 共享同一
+Promise 且只取消一次、`isBusy()` 抛错按空闲处理；dub 桩的 `isRunning` 恒为 false、只有
+`isBusy` 反映下载，确保下载中 taskgate 仍忙碌且取消会转调 `dub.cancelActive`。
+`regression.test.cjs` 另覆盖：preload `pathToFileUrl` 经同步 IPC 委托主进程
+`pathToFileURL`，对 Windows/POSIX 空格、中文、`#/?%` 正确百分号编码；抓帧失败保留旧 PNG、
+成功才换入、取消 kill 实际子进程；录屏转 MP4 的 `-n`；五语言运行时 pak 裁剪；单实例锁与
+第二实例恢复/聚焦。
 多语言改动后另需 `npm start` 逐页切换语言核对（含主进程报错与文件对话框标题）。手工验证：
 `npm start` 后用 `test_media/` 示例文件走一遍转码（含拖拽、取消、进度），观察主进程 `[ffgui]` /
 `[ffmpeg]` 日志；录屏页验证录制（含系统声音/麦克风勾选、取消清理半成品、转 MP4）；
@@ -80,7 +122,10 @@ aria2c 时，应自动回退内置 https 下载）、
 旧包与 `pending.json` 被清理；断网启动只在主进程留 `[ffgui]` 日志、不弹横幅；手动检查失败
 才显示错误行；
 任务执行中点窗口右上角关闭按钮应弹二次确认：选「继续任务」留在页面且任务照常跑完，
-选「取消任务并退出」后任务被取消、半成品被清理（录屏录制中应删除未完成的 webm）、窗口退出。
+选「取消任务并退出」后任务被取消、半成品被清理（录屏录制中应删除未完成的 webm）、窗口退出；
+确认退出后应立即在日志里看到「任务已全部结束（Nms）」，而不是固定等 500ms。录屏输出到
+无权限目录/磁盘写满时应提示写盘失败而不是崩溃；录制完成后播放器能拖动进度条（重封装成功）。
+同样在任务中点菜单退出/关窗，应用应取消任务并在收尾后退出，重复点退出不能卡死。
 
 ## 已知问题
 

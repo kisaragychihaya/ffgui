@@ -438,13 +438,46 @@ async function downloadAsset(url, target, onProgress, attempt = 0) {
     onProgress(base + received, total || (length ? base + length : 0));
   };
 
+  // 下载响应体的空闲看门狗：只限制「多久没收到数据」（DOWNLOAD_TIMEOUT_MS），
+  // 不限制总时长——大安装包正常下载十几分钟也不该被掐。openStream 的超时只覆盖
+  // 拿到响应头之前，响应头到了之后连接挂起（代理/中间层静默丢包）以前会一直等。
   await new Promise((resolve, reject) => {
     const output = fs.createWriteStream(partial, { flags: append ? 'a' : 'w' });
+    let settled = false;
+    let idleTimer = null;
+    // 看门狗中止、流错误、pipeline 回调可能先后到达：失败只处理一次
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = null;
+      // 两个流都要销毁，否则挂起的响应体会让进程一直等下去
+      res.destroy();
+      output.destroy();
+      reject(err);
+    };
+    const succeed = () => {
+      if (settled) return;
+      settled = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = null;
+      resolve();
+    };
+    const armIdleTimer = () => {
+      if (settled) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(
+        () => fail(new Error('下载超时：长时间没有收到数据')),
+        DOWNLOAD_TIMEOUT_MS,
+      );
+    };
+    armIdleTimer();
     res.on('data', (chunk) => {
       received += chunk.length;
       emitProgress(false);
+      armIdleTimer();
     });
-    pipeline(res, output, (err) => (err ? reject(err) : resolve()));
+    pipeline(res, output, (err) => (err ? fail(err) : succeed()));
   });
   emitProgress(true);
 
@@ -512,10 +545,13 @@ function findAsset(assets, name) {
 function findFullAsset(assets, version, arch) {
   const exact = findAsset(assets, `FFGui-${version}-${arch}-Setup.exe`);
   if (exact) return exact;
-  // 资产命名有出入时按「FFGui-*-Setup.exe」兜底（仍只下载安装包）
+  // 资产命名与预期有出入（如版本号带 v 前缀）时按「FFGui-*-Setup.exe」兜底，
+  // 但后缀必须带目标架构：只按通配匹配会在 x64 机器上选中 arm64 安装包
+  const suffix = `-${String(arch || '').toLowerCase()}-setup.exe`;
   const any = (assets || []).find(
     (asset) => asset && typeof asset.name === 'string'
       && /^FFGui-.+-Setup\.exe$/i.test(asset.name)
+      && asset.name.toLowerCase().endsWith(suffix)
       && typeof asset.browser_download_url === 'string'
   );
   return any ? { name: path.basename(any.name), url: any.browser_download_url } : null;

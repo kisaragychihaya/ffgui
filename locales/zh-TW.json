@@ -613,6 +613,7 @@
       "captureFrameFailed": "擷取影格失敗，請檢查該時間點是否有畫面",
       "recordBusy": "該輸出檔案已在錄製中，請先停止後再開始",
       "recordStreamMissing": "錄製輸出串流不存在（錄製已結束或未開始）",
+      "taskBusy": "已有 FFmpeg 任務正在執行，請等待目前任務結束或先取消",
       "imgconvFormat": "不支援的圖片格式",
       "imgconvQuality": "無效的品質層級",
       "imgconvNoInput": "沒有可轉換的圖片檔案"

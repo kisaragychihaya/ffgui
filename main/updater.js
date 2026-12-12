@@ -23,7 +23,7 @@ const RELEASES_API = 'https://api.github.com/repos/kisaragychihaya/ffgui/release
 const EVENT_CHANNEL = 'ffgui:updater-event';
 const CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000; // 自动检查最短间隔：4 小时
 const MAX_REDIRECTS = 5;
-const REQUEST_TIMEOUT_MS = 30000;
+const REQUEST_TIMEOUT_MS = 15000;
 const DOWNLOAD_TIMEOUT_MS = 60000;
 const MAX_CHAIN_HOPS = 8; // 链式增量最多连续跳的版本数，超出回退完整安装包
 
@@ -45,6 +45,7 @@ let current = { state: 'none' }; // 最近一次推送的状态（payload 契约
 let pending = null;
 let activeDownload = null; // 下载中的任务，防止重复触发
 let checking = false;
+let activeOp = null; // 当前检查/下载操作的取消令牌
 
 function updatesDir() {
   return path.join(app.getPath('userData'), 'updates');
@@ -72,6 +73,36 @@ function userAgent() {
   } catch {
     return 'FFGui-Updater';
   }
+}
+
+// ---------- 操作取消令牌 ----------
+
+function createOperation() {
+  return { cancelled: false, cancelFns: new Set() };
+}
+
+function createCancelError() {
+  return Object.assign(new Error('已取消更新'), { code: 'FFGUI_UPDATE_CANCELLED' });
+}
+
+function isCancelledError(err) {
+  return Boolean(err && err.code === 'FFGUI_UPDATE_CANCELLED');
+}
+
+function registerCancel(op, fn) {
+  if (!op || typeof fn !== 'function') return () => {};
+  if (op.cancelled) {
+    try {
+      fn();
+    } catch {
+      // 忽略取消回调异常
+    }
+    return () => {};
+  }
+  op.cancelFns.add(fn);
+  return () => {
+    op.cancelFns.delete(fn);
+  };
 }
 
 // ---------- 版本比较（纯函数，供测试） ----------
@@ -321,60 +352,174 @@ function pendingFiles() {
 
 // ---------- HTTP ----------
 
-function openStream(url, headers, redirects = MAX_REDIRECTS) {
+function openStream(url, headers, op = null, redirects = MAX_REDIRECTS) {
+  if (op && op.cancelled) return Promise.reject(createCancelError());
   return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers }, (res) => {
-      const status = res.statusCode || 0;
-      if (status >= 300 && status < 400 && res.headers.location) {
-        res.resume();
-        if (redirects <= 0) {
-          reject(new Error('重定向次数过多'));
-          return;
+    let settled = false;
+    let currentReq = null;
+    let timer = null;
+    let unregisterCancel = () => {};
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      unregisterCancel();
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (currentReq && typeof currentReq.destroy === 'function') {
+        try {
+          currentReq.destroy();
+        } catch {
+          // 忽略销毁错误
         }
-        const next = new URL(res.headers.location, url).toString();
-        resolve(openStream(next, headers, redirects - 1));
+      }
+      reject(err);
+    };
+
+    const succeed = (res) => {
+      if (settled) {
+        if (res && typeof res.destroy === 'function') res.destroy();
         return;
       }
+      settled = true;
+      cleanup();
+      if (currentReq && typeof currentReq.setTimeout === 'function') {
+        // 解除建连期 socket 超时，避免干扰后续长下载空闲看门狗
+        currentReq.setTimeout(0);
+      }
       resolve(res);
-    });
-    req.on('error', reject);
-    req.setTimeout(REQUEST_TIMEOUT_MS, () => req.destroy(new Error('请求超时')));
+    };
+
+    // 整条重定向链共享一个墙上时钟硬超时，覆盖 DNS / TLS / 多次 302 挂起
+    timer = setTimeout(() => fail(new Error('请求超时')), REQUEST_TIMEOUT_MS);
+    unregisterCancel = registerCancel(op, () => fail(createCancelError()));
+
+    const attempt = (targetUrl, remaining) => {
+      if (settled) return;
+      const req = https.get(targetUrl, { headers }, (res) => {
+        if (settled) {
+          if (res && typeof res.destroy === 'function') res.destroy();
+          return;
+        }
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400 && res.headers.location) {
+          res.resume();
+          if (remaining <= 0) {
+            fail(new Error('重定向次数过多'));
+            return;
+          }
+          let next = '';
+          try {
+            next = new URL(res.headers.location, targetUrl).toString();
+          } catch (err) {
+            fail(err);
+            return;
+          }
+          attempt(next, remaining - 1);
+          return;
+        }
+        succeed(res);
+      });
+      currentReq = req;
+      req.on('error', fail);
+      if (typeof req.setTimeout === 'function') {
+        req.setTimeout(REQUEST_TIMEOUT_MS, () => fail(new Error('请求超时')));
+      }
+    };
+
+    attempt(url, redirects);
   });
 }
 
-function readBody(res, limit = 4 * 1024 * 1024) {
+function readBody(res, limit = 4 * 1024 * 1024, op = null) {
+  if (op && op.cancelled) {
+    if (res && typeof res.destroy === 'function') res.destroy();
+    return Promise.reject(createCancelError());
+  }
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
+    let settled = false;
+    let ended = false;
+    let timer = null;
+    let unregisterCancel = () => {};
+
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      unregisterCancel();
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (res && typeof res.destroy === 'function') {
+        try {
+          res.destroy();
+        } catch {
+          // 忽略销毁错误
+        }
+      }
+      reject(err);
+    };
+
+    const succeed = (buf) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(buf);
+    };
+
+    timer = setTimeout(() => fail(new Error('读取响应超时')), REQUEST_TIMEOUT_MS);
+    unregisterCancel = registerCancel(op, () => fail(createCancelError()));
+
     res.on('data', (chunk) => {
+      if (settled) return;
       size += chunk.length;
       if (size > limit) {
-        res.destroy(new Error('响应内容过大'));
+        fail(new Error('响应内容过大'));
         return;
       }
       chunks.push(chunk);
     });
-    res.on('error', reject);
-    res.on('end', () => resolve(Buffer.concat(chunks)));
+    res.on('error', fail);
+    res.on('aborted', () => fail(new Error('连接中断')));
+    res.on('close', () => {
+      if (!ended) fail(new Error('连接意外关闭'));
+    });
+    res.on('end', () => {
+      ended = true;
+      succeed(Buffer.concat(chunks));
+    });
   });
 }
 
-async function fetchJson(url) {
+async function fetchJson(url, op = null) {
   const res = await openStream(url, {
     'User-Agent': userAgent(),
     Accept: 'application/vnd.github+json, application/json',
-  });
+  }, op);
   if (res.statusCode !== 200) {
     res.resume();
     throw new Error(`HTTP ${res.statusCode}`);
   }
-  const body = await readBody(res);
+  const body = await readBody(res, 4 * 1024 * 1024, op);
   return JSON.parse(body.toString('utf8'));
 }
 
 // 下载到 target，旁边的 .partial 用于断点续传：
 // 已有 .partial 时带 Range 请求，服务端不是 206 就从头写。
-async function downloadAsset(url, target, onProgress, attempt = 0) {
+async function downloadAsset(url, target, onProgress, attempt = 0, op = null) {
+  if (op && op.cancelled) throw createCancelError();
   const partial = `${target}.partial`;
   let start = 0;
   try {
@@ -385,7 +530,11 @@ async function downloadAsset(url, target, onProgress, attempt = 0) {
   }
   const headers = { 'User-Agent': userAgent(), Accept: 'application/octet-stream' };
   if (start > 0) headers.Range = `bytes=${start}-`;
-  const res = await openStream(url, headers);
+  const res = await openStream(url, headers, op);
+  if (op && op.cancelled) {
+    res.destroy();
+    throw createCancelError();
+  }
   const status = res.statusCode || 0;
   if (status === 416) {
     // 续传区间无效：丢掉半成品从头再来一次
@@ -396,7 +545,7 @@ async function downloadAsset(url, target, onProgress, attempt = 0) {
       } catch {
         // 忽略
       }
-      return downloadAsset(url, target, onProgress, attempt + 1);
+      return downloadAsset(url, target, onProgress, attempt + 1, op);
     }
     throw new Error('HTTP 416');
   }
@@ -420,7 +569,7 @@ async function downloadAsset(url, target, onProgress, attempt = 0) {
         } catch {
           // 忽略
         }
-        return downloadAsset(url, target, onProgress, attempt + 1);
+        return downloadAsset(url, target, onProgress, attempt + 1, op);
       }
       base = offset;
       const fullSize = match[3] === '*' ? 0 : Number(match[3]);
@@ -431,6 +580,7 @@ async function downloadAsset(url, target, onProgress, attempt = 0) {
   let received = 0;
   let lastEmit = 0;
   const emitProgress = (force) => {
+    if (op && op.cancelled) return;
     if (typeof onProgress !== 'function') return;
     const now = Date.now();
     if (!force && now - lastEmit < 200) return;
@@ -445,12 +595,17 @@ async function downloadAsset(url, target, onProgress, attempt = 0) {
     const output = fs.createWriteStream(partial, { flags: append ? 'a' : 'w' });
     let settled = false;
     let idleTimer = null;
-    // 看门狗中止、流错误、pipeline 回调可能先后到达：失败只处理一次
+    let unregisterCancel = () => {};
+    const cleanup = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = null;
+      unregisterCancel();
+    };
+    // 看门狗中止、取消、流错误、pipeline 回调可能先后到达：失败只处理一次
     const fail = (err) => {
       if (settled) return;
       settled = true;
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = null;
+      cleanup();
       // 两个流都要销毁，否则挂起的响应体会让进程一直等下去
       res.destroy();
       output.destroy();
@@ -459,8 +614,7 @@ async function downloadAsset(url, target, onProgress, attempt = 0) {
     const succeed = () => {
       if (settled) return;
       settled = true;
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = null;
+      cleanup();
       resolve();
     };
     const armIdleTimer = () => {
@@ -471,6 +625,7 @@ async function downloadAsset(url, target, onProgress, attempt = 0) {
         DOWNLOAD_TIMEOUT_MS,
       );
     };
+    unregisterCancel = registerCancel(op, () => fail(createCancelError()));
     armIdleTimer();
     res.on('data', (chunk) => {
       received += chunk.length;
@@ -479,6 +634,7 @@ async function downloadAsset(url, target, onProgress, attempt = 0) {
     });
     pipeline(res, output, (err) => (err ? fail(err) : succeed()));
   });
+  if (op && op.cancelled) throw createCancelError();
   emitProgress(true);
 
   fs.rmSync(target, { force: true });
@@ -557,13 +713,15 @@ function findFullAsset(assets, version, arch) {
   return any ? { name: path.basename(any.name), url: any.browser_download_url } : null;
 }
 
-async function loadManifest(assets, version, arch) {
+async function loadManifest(assets, version, arch, op = null) {
+  if (op && op.cancelled) throw createCancelError();
   const asset = findAsset(assets, `delta-update-${version}-${arch}.json`);
   if (!asset) return null;
   try {
-    const manifest = await fetchJson(asset.url);
+    const manifest = await fetchJson(asset.url, op);
     return manifest && typeof manifest === 'object' ? manifest : null;
   } catch (err) {
+    if (isCancelledError(err) || (op && op.cancelled)) throw err;
     console.log(`[ffgui] 读取增量清单失败: ${err.message}`);
     return null;
   }
@@ -575,7 +733,8 @@ async function loadManifest(assets, version, arch) {
 // 只有第一跳能核对本地源文件哈希；后续跳的源文件哈希由 xdelta3 在应用时自验
 // （补丁尾部带目标校验和，源不符会解码失败并中断，安装目录停在最后一个一致版本）。
 async function resolveDeltaChain(options) {
-  const { latest, arch, installDir: baseDir, latestManifest, latestAssets } = options;
+  const { latest, arch, installDir: baseDir, latestManifest, latestAssets, op = null } = options;
+  if (op && op.cancelled) throw createCancelError();
   const from = normalizeVersion(options.currentVersion);
   const hopOf = (manifest, assets, fromVersion) => {
     const asset = findAsset(assets, manifest.package);
@@ -588,18 +747,22 @@ async function resolveDeltaChain(options) {
   // 单跳直达：最新版清单的 fromVersion 就是当前版本
   if (normalizeVersion(latestManifest.version) === latest
     && await isDeltaApplicable(latestManifest, { currentVersion: from, arch, installDir: baseDir })) {
+    if (op && op.cancelled) throw createCancelError();
     const hop = hopOf(latestManifest, latestAssets, from);
     return hop ? { hops: [hop] } : null;
   }
+  if (op && op.cancelled) throw createCancelError();
   console.log('[ffgui] 最新版增量清单不直抵当前版本，尝试拼跨版本增量链');
 
   let releases;
   try {
-    releases = await fetchJson(RELEASES_API);
+    releases = await fetchJson(RELEASES_API, op);
   } catch (err) {
+    if (isCancelledError(err) || (op && op.cancelled)) throw err;
     console.log(`[ffgui] 获取 Release 列表失败，无法拼增量链: ${err.message}`);
     return null;
   }
+  if (op && op.cancelled) throw createCancelError();
   if (!Array.isArray(releases)) return null;
   const candidates = [];
   for (const rel of releases) {
@@ -615,6 +778,7 @@ async function resolveDeltaChain(options) {
   const hops = [];
   let v = from;
   while (compareVersions(v, latest) < 0) {
+    if (op && op.cancelled) throw createCancelError();
     if (hops.length >= MAX_CHAIN_HOPS) {
       console.log(`[ffgui] 增量链超过 ${MAX_CHAIN_HOPS} 跳，回退完整安装包`);
       return null;
@@ -623,7 +787,8 @@ async function resolveDeltaChain(options) {
     if (!cand) return null;
     const manifest = cand.version === latest && latestManifest
       ? latestManifest
-      : await loadManifest(cand.assets, cand.version, arch);
+      : await loadManifest(cand.assets, cand.version, arch, op);
+    if (op && op.cancelled) throw createCancelError();
     if (!manifest || manifest.schema !== 1) return null;
     if (normalizeVersion(manifest.version) !== cand.version) return null;
     if (normalizeVersion(manifest.fromVersion) !== v) return null; // 链条必须严格衔接
@@ -631,6 +796,7 @@ async function resolveDeltaChain(options) {
     if (!isSafeRelativePath(manifest.package) || !isSha256(manifest.packageSha256)) return null;
     if (hops.length === 0) {
       const usable = await isDeltaApplicable(manifest, { currentVersion: from, arch, installDir: baseDir });
+      if (op && op.cancelled) throw createCancelError();
       if (!usable) return null;
     }
     const hop = hopOf(manifest, cand.assets, v);
@@ -644,15 +810,20 @@ async function resolveDeltaChain(options) {
 // ---------- 下载流程 ----------
 
 // 下载 + sha256 校验（校验失败删包重下一次），返回目标路径；仍失败抛错
-async function downloadVerified(asset, expectedSha256, onProgress) {
+async function downloadVerified(asset, expectedSha256, onProgress, op = null) {
+  if (op && op.cancelled) throw createCancelError();
   const target = path.join(updatesDir(), path.basename(asset.name));
-  await downloadAsset(asset.url, target, onProgress);
+  await downloadAsset(asset.url, target, onProgress, 0, op);
+  if (op && op.cancelled) throw createCancelError();
   let ok = await verifyFile(target, expectedSha256);
+  if (op && op.cancelled) throw createCancelError();
   if (!ok) {
     console.log('[ffgui] 更新包校验失败，重新下载');
     fs.rmSync(target, { force: true });
-    await downloadAsset(asset.url, target, onProgress);
+    await downloadAsset(asset.url, target, onProgress, 0, op);
+    if (op && op.cancelled) throw createCancelError();
     ok = await verifyFile(target, expectedSha256);
+    if (op && op.cancelled) throw createCancelError();
     if (!ok) {
       fs.rmSync(target, { force: true });
       throw Object.assign(new Error('更新包校验失败'), { code: 'FFGUI_UPDATE_VERIFY' });
@@ -671,11 +842,13 @@ function downloadFailed(err) {
   emit({ state: 'error', error: code });
 }
 
-async function startDownload({ version, kind, asset, expectedSha256 }) {
+async function startDownload({ version, kind, asset, expectedSha256, op = null }) {
+  if (op && op.cancelled) return;
   ensureUpdatesDir();
   const target = path.join(updatesDir(), path.basename(asset.name));
   activeDownload = { version, kind, target };
   const onProgress = (bytes, total) => {
+    if (op && op.cancelled) return;
     const progress = total > 0 ? Math.min(1, bytes / total) : 0;
     emit({
       state: 'downloading',
@@ -686,27 +859,37 @@ async function startDownload({ version, kind, asset, expectedSha256 }) {
   };
   emit({ state: 'downloading', version, apply: kind, progress: 0 });
   try {
-    await downloadVerified(asset, expectedSha256, onProgress);
+    await downloadVerified(asset, expectedSha256, onProgress, op);
+    if (op && op.cancelled) throw createCancelError();
     pending = { version, apply: kind, file: target };
     savePending({ version, apply: kind, file: target });
     activeDownload = null;
     console.log(`[ffgui] 更新包下载完成: ${path.basename(target)}`);
     emit({ state: 'downloaded', version, apply: kind });
   } catch (err) {
-    downloadFailed(err);
+    if (isCancelledError(err) || (op && op.cancelled)) {
+      if (!op || activeOp === op) activeDownload = null;
+      console.log('[ffgui] 已取消更新下载');
+      return;
+    }
+    if (!op || activeOp === op) downloadFailed(err);
+    else console.log(`[ffgui] 已过期下载失败: ${err.message}`);
   }
 }
 
 // 链式增量：逐跳下载校验，进度按跳数均摊；全部就绪后一次性写入 pending
-async function startChainDownload({ version, hops }) {
+async function startChainDownload({ version, hops, op = null }) {
+  if (op && op.cancelled) return;
   ensureUpdatesDir();
   activeDownload = { version, kind: 'delta', target: '' };
   emit({ state: 'downloading', version, apply: 'delta', progress: 0 });
   const files = [];
   try {
     for (let i = 0; i < hops.length; i += 1) {
+      if (op && op.cancelled) throw createCancelError();
       const hop = hops[i];
       const onProgress = (bytes, total) => {
+        if (op && op.cancelled) return;
         const part = total > 0 ? Math.min(1, bytes / total) : 0;
         const progress = (i + part) / hops.length;
         emit({
@@ -716,7 +899,7 @@ async function startChainDownload({ version, hops }) {
           progress: Number(progress.toFixed(4)),
         });
       };
-      const target = await downloadVerified(hop.asset, hop.sha256, onProgress);
+      const target = await downloadVerified(hop.asset, hop.sha256, onProgress, op);
       files.push({
         file: target,
         version: hop.version,
@@ -724,13 +907,20 @@ async function startChainDownload({ version, hops }) {
         sha256: hop.sha256,
       });
     }
+    if (op && op.cancelled) throw createCancelError();
     pending = { version, apply: 'delta', file: files[files.length - 1].file, files };
     savePending(pending);
     activeDownload = null;
     console.log(`[ffgui] 链式增量包下载完成：${files.length} 跳，目标 ${version}`);
     emit({ state: 'downloaded', version, apply: 'delta' });
   } catch (err) {
-    downloadFailed(err);
+    if (isCancelledError(err) || (op && op.cancelled)) {
+      if (!op || activeOp === op) activeDownload = null;
+      console.log('[ffgui] 已取消链式更新下载');
+      return;
+    }
+    if (!op || activeOp === op) downloadFailed(err);
+    else console.log(`[ffgui] 已过期链式下载失败: ${err.message}`);
   }
 }
 
@@ -748,10 +938,13 @@ async function checkForUpdates(manual = false) {
     }
   }
 
+  const op = createOperation();
+  activeOp = op;
   checking = true;
   emit({ state: 'checking' });
   try {
-    const release = await fetchJson(RELEASE_API);
+    const release = await fetchJson(RELEASE_API, op);
+    if (op.cancelled) return current;
     const latest = normalizeVersion(release && release.tag_name);
     saveLastCheck();
     if (!latest) throw new Error('Release 缺少 tag_name');
@@ -765,7 +958,8 @@ async function checkForUpdates(manual = false) {
 
     const arch = process.arch;
     const assets = Array.isArray(release.assets) ? release.assets : [];
-    const manifest = await loadManifest(assets, latest, arch);
+    const manifest = await loadManifest(assets, latest, arch, op);
+    if (op.cancelled) return current;
     const chain = await resolveDeltaChain({
       latest,
       arch,
@@ -773,17 +967,19 @@ async function checkForUpdates(manual = false) {
       installDir: installDir(),
       latestManifest: manifest,
       latestAssets: assets,
+      op,
     });
+    if (op.cancelled) return current;
 
     if (chain && chain.hops.length === 1) {
       console.log('[ffgui] 增量包适用，开始下载 delta');
       const hop = chain.hops[0];
-      await startDownload({ version: latest, kind: 'delta', asset: hop.asset, expectedSha256: hop.sha256 });
+      await startDownload({ version: latest, kind: 'delta', asset: hop.asset, expectedSha256: hop.sha256, op });
       return current;
     }
     if (chain) {
       console.log(`[ffgui] 跨版本链式增量：${app.getVersion()} -> ${chain.hops.map((h) => h.version).join(' -> ')}`);
-      await startChainDownload({ version: latest, hops: chain.hops });
+      await startChainDownload({ version: latest, hops: chain.hops, op });
       return current;
     }
     console.log('[ffgui] 增量包不适用，改用完整安装包');
@@ -792,16 +988,31 @@ async function checkForUpdates(manual = false) {
     const fullAsset = findAsset(assets, fullName) || findFullAsset(assets, latest, arch);
     if (!fullAsset) throw new Error('Release 中没有可用的安装包');
     console.log(`[ffgui] 完整安装包: ${fullAsset.name}`);
-    await startDownload({ version: latest, kind: 'full', asset: fullAsset, expectedSha256: null });
+    await startDownload({ version: latest, kind: 'full', asset: fullAsset, expectedSha256: null, op });
     return current;
   } catch (err) {
+    if (isCancelledError(err) || op.cancelled) {
+      console.log('[ffgui] 已取消检查更新');
+      if (activeOp === op) {
+        activeDownload = null;
+        emit({ state: 'none' });
+      }
+      return current;
+    }
     console.log(`[ffgui] 检查更新失败: ${err.message}`);
     // 自动检查失败不打扰用户（只记日志）；手动检查要给出错误
-    if (manual) emit({ state: 'error', error: 'FFGUI_UPDATE_NETWORK' });
-    else if (current.state !== 'downloading') emit({ state: 'none' });
+    if (activeOp === op) {
+      if (manual) emit({ state: 'error', error: 'FFGUI_UPDATE_NETWORK' });
+      else if (current.state !== 'downloading') emit({ state: 'none' });
+    }
     return current;
   } finally {
-    checking = false;
+    // 只有当前仍是该次检查时才复位，防止旧调用收尾误伤取消后新发起的检查
+    if (activeOp === op) {
+      activeOp = null;
+      checking = false;
+      activeDownload = null;
+    }
   }
 }
 
@@ -908,6 +1119,33 @@ function applyUpdate() {
   return current;
 }
 
+// ---------- 取消更新 ----------
+
+function cancelUpdate() {
+  if (activeOp) {
+    const op = activeOp;
+    activeOp = null;
+    checking = false;
+    activeDownload = null;
+    op.cancelled = true;
+    for (const fn of op.cancelFns) {
+      try {
+        fn();
+      } catch {
+        // 忽略单个取消钩子异常
+      }
+    }
+    op.cancelFns.clear();
+    console.log('[ffgui] 已取消更新');
+    emit({ state: 'none' });
+    return current;
+  }
+  if (current.state === 'error') {
+    emit({ state: 'none' });
+  }
+  return current;
+}
+
 // ---------- 初始化与 IPC ----------
 
 function registerUpdaterIpc() {
@@ -917,6 +1155,7 @@ function registerUpdaterIpc() {
   });
   ipcMain.handle('ffgui:updater-state', () => current);
   ipcMain.handle('ffgui:updater-apply', () => applyUpdate());
+  ipcMain.handle('ffgui:updater-cancel', () => cancelUpdate());
 }
 
 function init() {
@@ -939,6 +1178,7 @@ module.exports = {
   init,
   registerUpdaterIpc,
   checkForUpdates,
+  cancelUpdate,
   applyUpdate,
   getState,
   normalizeVersion,
@@ -949,5 +1189,6 @@ module.exports = {
   cleanupDownloads,
   RELEASE_API,
   RELEASES_API,
+  REQUEST_TIMEOUT_MS,
   MAX_CHAIN_HOPS,
 };

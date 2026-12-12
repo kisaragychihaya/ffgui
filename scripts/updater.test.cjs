@@ -605,10 +605,10 @@ test('启动清理：保留 pending.json 指向的包，删除其余旧包与半
 
   // IPC 注册齐全，重复 init 幂等
   assert.deepEqual([...h.handlers.keys()].sort(), [
-    'ffgui:updater-apply', 'ffgui:updater-check', 'ffgui:updater-state',
+    'ffgui:updater-apply', 'ffgui:updater-cancel', 'ffgui:updater-check', 'ffgui:updater-state',
   ]);
   h.api.init();
-  assert.equal(h.handlers.size, 3);
+  assert.equal(h.handlers.size, 4);
 });
 
 test('启动清理：pending 已装上或文件丢失时清掉标记与残留包', () => {
@@ -1243,4 +1243,435 @@ test('全量包兜底：只有异架构安装包时不下载，报网络错误',
   assert.equal(h.lastEvent().error, 'FFGUI_UPDATE_NETWORK');
   assert.equal(h.api.getState().state, 'error');
   assert.equal(h.spawnCalls.length, 0);
+});
+
+// ---------- 请求硬超时与异常断连（自动消退） ----------
+
+// 可控 https.get：暴露每个请求的 req 与 cb，便于模拟建连挂起/迟到/取消销毁
+function controllableHttps(handler) {
+  const calls = [];
+  const https = {
+    calls,
+    get(url, options, cb) {
+      const req = new EventEmitter();
+      req.setTimeout = (ms, onTimeout) => {
+        req.lastTimeoutMs = ms;
+        req.onTimeout = onTimeout;
+        return req;
+      };
+      req.destroy = (err) => {
+        req.destroyed = true;
+        req.destroyedWith = err;
+      };
+      const record = { url, headers: (options && options.headers) || {}, req, cb };
+      calls.push(record);
+      setImmediate(() => handler(record, cb));
+      return req;
+    },
+  };
+  return { https, calls };
+}
+
+test('检查建连挂起超时：15s 硬超时后自动消退（自动检查回 none，手动检查报网络错误）', async () => {
+  const autoTimers = fakeTimers();
+  const autoNet = controllableHttps(() => {
+    // 故意不调用 cb，模拟 DNS / 建连 / TLS 挂起
+  });
+  const auto = loadUpdater({
+    https: autoNet.https,
+    setTimeout: autoTimers.setTimeout,
+    clearTimeout: autoTimers.clearTimeout,
+  });
+
+  const autoPromise = auto.api.checkForUpdates(false);
+  await waitFor(() => autoTimers.pending().some((t) => t.ms === 15000), '请求 15s 超时挂载');
+  const autoReqTimer = autoTimers.pending().find((t) => t.ms === 15000);
+  autoReqTimer.fn();
+  await autoPromise;
+
+  assert.equal(autoNet.calls[0].req.destroyed, true, '超时必须销毁挂起请求');
+  assert.deepEqual(auto.states(), ['checking', 'none']);
+  assert.equal(auto.api.getState().state, 'none');
+  assert.equal(autoTimers.pending().length, 0, '超时后不应遗留定时器');
+
+  const manualTimers = fakeTimers();
+  const manualNet = controllableHttps(() => {});
+  const manual = loadUpdater({
+    https: manualNet.https,
+    setTimeout: manualTimers.setTimeout,
+    clearTimeout: manualTimers.clearTimeout,
+  });
+
+  const manualPromise = manual.api.checkForUpdates(true);
+  await waitFor(() => manualTimers.pending().some((t) => t.ms === 15000), '手动检查 15s 超时挂载');
+  manualTimers.pending().find((t) => t.ms === 15000).fn();
+  await manualPromise;
+
+  assert.equal(manualNet.calls[0].req.destroyed, true);
+  assert.deepEqual(manual.states(), ['checking', 'error']);
+  assert.equal(manual.lastEvent().error, 'FFGUI_UPDATE_NETWORK');
+  assert.equal(manualTimers.pending().length, 0);
+});
+
+test('响应体读取保护：响应头后挂起超时或未 end 直接 close 均自动消退', async () => {
+  // 1) 响应体挂起超时
+  const timers = fakeTimers();
+  const hanging = [];
+  const hangNet = controllableHttps((record, cb) => {
+    const res = hangingResponse({ 'content-type': 'application/json' });
+    hanging.push(res);
+    cb(res);
+  });
+  const h1 = loadUpdater({
+    https: hangNet.https,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+
+  const p1 = h1.api.checkForUpdates(false);
+  await waitFor(() => hanging.length === 1 && timers.pending().some((t) => t.ms === 15000), 'readBody 超时挂载');
+  timers.pending().find((t) => t.ms === 15000).fn();
+  await p1;
+
+  assert.equal(hanging[0].destroyed, true, '读取响应体超时必须销毁流');
+  assert.deepEqual(h1.states(), ['checking', 'none']);
+  assert.equal(timers.pending().length, 0);
+
+  // 2) 未触发 end 直接 destroy（仅触发 close）
+  const closeTimers = fakeTimers();
+  const closeNet = controllableHttps((record, cb) => {
+    const res = hangingResponse({ 'content-type': 'application/json' });
+    cb(res);
+    setImmediate(() => res.destroy());
+  });
+  const h2 = loadUpdater({
+    https: closeNet.https,
+    setTimeout: closeTimers.setTimeout,
+    clearTimeout: closeTimers.clearTimeout,
+  });
+
+  await h2.api.checkForUpdates(false);
+  assert.deepEqual(h2.states(), ['checking', 'none']);
+  assert.equal(closeTimers.pending().length, 0);
+});
+
+// ---------- 取消检查与取消下载 ----------
+
+test('取消 checking 态：IPC 取消后立刻销毁请求、清理定时器并恢复 none，可再次检查', async () => {
+  const timers = fakeTimers();
+  let allowSuccess = false;
+  const net = controllableHttps((record, cb) => {
+    if (!allowSuccess) return; // 首次挂起
+    cb(fakeResponse({ statusCode: 200, body: releaseBody('0.7.4', []) }));
+  });
+  const h = loadUpdater({
+    https: net.https,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+  h.api.registerUpdaterIpc();
+
+  const checkPromise = h.api.checkForUpdates(true);
+  await waitFor(() => net.calls.length === 1 && timers.pending().some((t) => t.ms === 15000), '请求发出');
+  assert.equal(h.api.getState().state, 'checking');
+
+  const cancelHandler = h.handlers.get('ffgui:updater-cancel');
+  const cancelledState = await cancelHandler();
+  await checkPromise;
+
+  assert.equal(cancelledState.state, 'none');
+  assert.equal(net.calls[0].req.destroyed, true, '取消必须销毁在途请求');
+  assert.deepEqual(h.states(), ['checking', 'none']);
+  assert.equal(timers.pending().length, 0, '取消后不得残留请求定时器');
+
+  // 取消后可立即重新检查
+  allowSuccess = true;
+  await h.api.checkForUpdates(true);
+  assert.equal(h.api.getState().state, 'none');
+  assert.equal(net.calls.length, 2);
+  assert.equal(timers.pending().length, 0);
+});
+
+test('取消 available 态（拉清单阶段）：立即中止且不回退请求完整安装包', async () => {
+  const timers = fakeTimers();
+  const fullUrl = 'https://dl.example.com/FFGui-0.8.0-x64-Setup.exe';
+  const manifestUrl = 'https://dl.example.com/delta-update-0.8.0-x64.json';
+  const net = controllableHttps((record, cb) => {
+    if (record.url === RELEASE_API) {
+      cb(fakeResponse({
+        statusCode: 200,
+        body: releaseBody('0.8.0', [
+          asset('delta-update-0.8.0-x64.json', manifestUrl),
+          asset('FFGui-0.8.0-x64-Setup.exe', fullUrl),
+        ]),
+      }));
+      return;
+    }
+    if (record.url === manifestUrl) {
+      // 清单请求挂起，等待取消
+      return;
+    }
+    assert.fail(`取消后不应继续请求 ${record.url}`);
+  });
+  const h = loadUpdater({
+    https: net.https,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+
+  const p = h.api.checkForUpdates(true);
+  await waitFor(() => net.calls.some((c) => c.url === manifestUrl), 'manifest 请求发出');
+  assert.equal(h.api.getState().state, 'available');
+
+  h.api.cancelUpdate();
+  await p;
+
+  assert.equal(net.calls.some((c) => c.url === fullUrl), false, '取消后绝不能吞掉取消异常回退 full');
+  assert.equal(h.api.getState().state, 'none');
+  assert.deepEqual(h.states(), ['checking', 'available', 'none']);
+  assert.equal(timers.pending().length, 0);
+});
+
+test('取消 downloading 态：销毁流、清 60s 看门狗、不写 pending，且支持后续重下', async () => {
+  const timers = fakeTimers();
+  const downloadStreams = [];
+  let attempt = 0;
+  const net = controllableHttps((record, cb) => {
+    if (record.url === RELEASE_API) {
+      cb(fakeResponse({
+        statusCode: 200,
+        body: releaseBody('0.8.0', [
+          asset('FFGui-0.8.0-x64-Setup.exe', 'https://dl.example.com/full.exe'),
+        ]),
+      }));
+      return;
+    }
+    attempt += 1;
+    if (attempt === 1) {
+      const res = new Readable({ read() {} });
+      res.statusCode = 200;
+      res.headers = { 'content-length': '8' };
+      downloadStreams.push(res);
+      cb(res);
+      setImmediate(() => res.push(Buffer.from('HALF')));
+      return;
+    }
+    assert.equal(record.headers.Range, 'bytes=4-', '取消保留的 .partial 应支持续传');
+    cb(fakeResponse({
+      statusCode: 206,
+      headers: { 'content-length': '4', 'content-range': 'bytes 4-7/8' },
+      body: 'TAIL',
+    }));
+  });
+  const h = loadUpdater({
+    https: net.https,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+  const target = path.join(h.updatesDir, 'FFGui-0.8.0-x64-Setup.exe');
+
+  const p = h.api.checkForUpdates(true);
+  await waitFor(
+    () => timers.idlePending().length > 0
+      && h.events.some((e) => e.state === 'downloading' && e.progress > 0)
+      && fs.existsSync(`${target}.partial`)
+      && fs.statSync(`${target}.partial`).size === 4,
+    '收到半截数据并落盘',
+  );
+
+  h.api.cancelUpdate();
+  await p;
+  // 等待 WriteStream 异步关闭释放文件句柄（Windows 下同步 stat/rename 依赖）
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  assert.equal(downloadStreams[0].destroyed, true, '取消下载必须销毁响应流');
+  assert.equal(timers.pending().length, 0, '取消下载必须清理看门狗和请求定时器');
+  assert.equal(h.api.getState().state, 'none');
+  assert.equal(h.events.some((e) => e.state === 'error'), false, '取消不得推送 error');
+  assert.equal(fs.existsSync(target), false, '取消后不得生成目标安装包');
+  assert.equal(fs.existsSync(path.join(h.updatesDir, 'pending.json')), false);
+
+  // 再次检查可正常续传完成
+  await h.api.checkForUpdates(true);
+  assert.equal(h.api.getState().state, 'downloaded');
+  assert.equal(fs.readFileSync(target, 'utf8'), 'HALFTAIL');
+  assert.equal(timers.pending().length, 0);
+});
+
+test('竞态防护：取消旧检查后立即发起新检查，旧检查异步迟到不干扰新检查', async () => {
+  const timers = fakeTimers();
+  let firstCb = null;
+  let secondCb = null;
+  let reqCount = 0;
+  const net = controllableHttps((record, cb) => {
+    reqCount += 1;
+    if (reqCount === 1) {
+      firstCb = cb;
+      return;
+    }
+    if (reqCount === 2) {
+      secondCb = cb;
+    }
+  });
+  const h = loadUpdater({
+    https: net.https,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+  });
+
+  const p1 = h.api.checkForUpdates(true);
+  await waitFor(() => firstCb !== null, '第一次请求发出');
+
+  h.api.cancelUpdate();
+  const p2 = h.api.checkForUpdates(true);
+  assert.equal(h.api.getState().state, 'checking', '取消后立即重查应立刻进入 checking');
+  await waitFor(() => secondCb !== null, '第二次请求发出');
+
+  // 模拟旧请求的响应在取消并重查后迟到（带失败状态码）
+  firstCb(fakeResponse({ statusCode: 500 }));
+  await p1;
+  assert.equal(h.api.getState().state, 'checking', '旧检查结束不能重置新检查的 checking 状态');
+
+  // 完成第二次检查
+  secondCb(fakeResponse({ statusCode: 200, body: releaseBody('0.7.4', []) }));
+  await p2;
+
+  assert.equal(h.api.getState().state, 'none');
+  assert.equal(timers.pending().length, 0);
+});
+
+test('error 态取消清空错误状态，downloaded 态取消不删除待安装包', async () => {
+  const net = fakeHttps((record, cb) => cb(fakeResponse({ statusCode: 503 })));
+  const h = loadUpdater({ https: net });
+
+  await h.api.checkForUpdates(true);
+  assert.equal(h.api.getState().state, 'error');
+  h.api.cancelUpdate();
+  assert.equal(h.api.getState().state, 'none');
+
+  // downloaded 态不受 cancelUpdate 影响
+  const { https } = fullReleaseHttps({
+    onAsset: (record, cb) => cb(fakeResponse({
+      statusCode: 200,
+      headers: { 'content-length': '4' },
+      body: 'FULL',
+    })),
+  });
+  const h2 = loadUpdater({ https });
+  await h2.api.checkForUpdates(true);
+  assert.equal(h2.api.getState().state, 'downloaded');
+  h2.api.cancelUpdate();
+  assert.equal(h2.api.getState().state, 'downloaded');
+  assert.equal(fs.existsSync(path.join(h2.updatesDir, 'pending.json')), true);
+});
+
+// ---------- 首页更新横幅 UI 交互 ----------
+
+function makeFakeDomEl() {
+  const classes = new Set();
+  const listeners = new Map();
+  return {
+    textContent: '',
+    disabled: false,
+    classList: {
+      add: (...names) => names.forEach((n) => classes.add(n)),
+      remove: (...names) => names.forEach((n) => classes.delete(n)),
+      toggle: (name, force) => {
+        if (force === undefined) {
+          if (classes.has(name)) classes.delete(name);
+          else classes.add(name);
+        } else if (force) {
+          classes.add(name);
+        } else {
+          classes.delete(name);
+        }
+      },
+      contains: (name) => classes.has(name),
+    },
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+    click: () => (listeners.get('click') ? listeners.get('click')() : undefined),
+  };
+}
+
+test('首页更新横幅：checking/downloading 显示取消按钮并同步主进程状态', async () => {
+  const html = fs.readFileSync(path.join(repo, 'html', 'index.html'), 'utf8');
+  assert.match(html, /id="update-banner-cancel"[^>]*data-i18n="common\.cancel"/,
+    'index.html 必须包含带 common.cancel 键的更新取消按钮');
+
+  const indexJs = fs.readFileSync(path.join(repo, 'html', 'js', 'index.js'), 'utf8');
+  const start = indexJs.indexOf('(function initUpdateBanner()');
+  assert.ok(start >= 0, 'index.js 必须包含 initUpdateBanner');
+  const bannerScript = indexJs.slice(start);
+
+  const elements = {
+    'update-banner': makeFakeDomEl(),
+    'update-banner-text': makeFakeDomEl(),
+    'update-banner-apply': makeFakeDomEl(),
+    'update-banner-later': makeFakeDomEl(),
+    'update-banner-cancel': makeFakeDomEl(),
+    'update-banner-close': makeFakeDomEl(),
+  };
+  elements['update-banner'].classList.add('hidden');
+
+  let emitToRenderer = null;
+  let cancelCalls = 0;
+  let stateResult = { state: 'none' };
+  const ffgui = {
+    platform: 'win32',
+    onUpdaterEvent: (cb) => {
+      emitToRenderer = cb;
+      return () => {};
+    },
+    updaterState: async () => stateResult,
+    updaterApply: async () => stateResult,
+    updaterCancel: async () => {
+      cancelCalls += 1;
+      return { state: 'none' };
+    },
+  };
+  const zhDict = JSON.parse(fs.readFileSync(path.join(repo, 'locales', 'zh-CN.json'), 'utf8'));
+  const t = (key, vars = {}) => {
+    let val = key.split('.').reduce((acc, part) => (acc && acc[part] !== undefined ? acc[part] : undefined), zhDict);
+    if (typeof val !== 'string') return key;
+    for (const [k, v] of Object.entries(vars)) val = val.split(`{{${k}}}`).join(String(v));
+    return val;
+  };
+
+  const ctx = {
+    document: { getElementById: (id) => elements[id] || null },
+    sessionStorage: { getItem: () => '', setItem() {}, removeItem() {} },
+    window: { ffgui, i18n: { t, onChange() {} } },
+    console: { log() {}, error() {} },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(bannerScript, ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  // checking：横幅可见，仅显示取消按钮
+  emitToRenderer({ state: 'checking' });
+  assert.equal(elements['update-banner'].classList.contains('hidden'), false);
+  assert.equal(elements['update-banner-cancel'].classList.contains('hidden'), false);
+  assert.equal(elements['update-banner-apply'].classList.contains('hidden'), true);
+  assert.equal(elements['update-banner-close'].classList.contains('hidden'), true);
+
+  // downloading：同样显示取消按钮，点击取消调用 updaterCancel 并收起横幅
+  emitToRenderer({ state: 'downloading', version: '0.8.0', apply: 'delta', progress: 0.42 });
+  assert.equal(elements['update-banner-cancel'].classList.contains('hidden'), false);
+  await elements['update-banner-cancel'].click();
+  assert.equal(cancelCalls, 1);
+  assert.equal(elements['update-banner'].classList.contains('hidden'), true);
+
+  // error：仅显示关闭按钮，点击关闭同步清主进程状态并收起横幅
+  emitToRenderer({ state: 'error', error: 'FFGUI_UPDATE_NETWORK' });
+  assert.equal(elements['update-banner-close'].classList.contains('hidden'), false);
+  assert.equal(elements['update-banner-cancel'].classList.contains('hidden'), true);
+  await elements['update-banner-close'].click();
+  assert.equal(cancelCalls, 2);
+  assert.equal(elements['update-banner'].classList.contains('hidden'), true);
+
+  // downloaded：显示立即重启更新与稍后，不显示取消按钮
+  emitToRenderer({ state: 'downloaded', version: '0.8.0', apply: 'delta' });
+  assert.equal(elements['update-banner-apply'].classList.contains('hidden'), false);
+  assert.equal(elements['update-banner-later'].classList.contains('hidden'), false);
+  assert.equal(elements['update-banner-cancel'].classList.contains('hidden'), true);
 });

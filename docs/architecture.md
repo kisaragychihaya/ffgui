@@ -24,8 +24,8 @@ main/updater.js     应用自动更新（仅 win32 + app.isPackaged，其他平�
                     脚本带 BOM 的 UTF-8——路径含中文）。pending.json 记 files 逐跳
                     列表，中断续装时跳过已装上的跳，剩余链与当前版本对不上则作废
                     并报 FFGUI_UPDATE_CHAIN。
-                    IPC ffgui:updater-check / updater-state / updater-apply，事件通道
-                    ffgui:updater-event；启动清理 userData/updates/ 下旧的安装包与半成品
+                    IPC ffgui:updater-check / updater-state / updater-apply / updater-cancel，
+                    事件通道 ffgui:updater-event；启动清理 userData/updates/ 下旧的安装包与半成品
 main/taskgate.js    窗口关闭/应用退出的任务聚合层：isBusy() 汇总 ffmpeg 任务 / 录屏写盘 /
                     光盘 / CD / 配音是否在跑（dub 用 isBusy() 覆盖配音任务与模型下载），
                     shutdown() 取消后轮询等待空闲（3s 超时兜底）：cancelAll() 依次取消并
@@ -158,7 +158,7 @@ preload/preload.js  contextBridge 暴露 window.ffgui：platform、versions、ge
                     discPickSource、discPickKeydb、discListDrives、discProbe、
                     discStart、discCancel、onDiscEvent、cdListDrives、cdProbe、cdLookup、
                     cdReleaseTracks、cdStart、cdCancel、onCdEvent、updaterCheck、
-                    updaterState、updaterApply、onUpdaterEvent。除主题、语言、光盘 /
+                    updaterState、updaterApply、updaterCancel、onUpdaterEvent。除主题、语言、光盘 /
                     CD 抓轨与自动更新外与主进程 IPC 同名；新增 IPC 只在此暴露最小 API
 html/*.html         index（首页导航卡片 + 顶部自动更新横幅 + 清除硬件信息缓存按钮）、convert、
                     merge、clip、crop、record、disc（统一光盘页，手动选「视频光盘 /
@@ -510,11 +510,16 @@ _cdp_debug.js       开发调试脚本（CDP 连渲染进程观察 video 加载�
 - 下载：目标文件名沿用资产名，先写 `<target>.partial`；存在 `.partial` 时带 `Range` 续传，
   服务端不返回 206 或起点不一致则从头下载；进度按已接收字节 / Content-Length 推送；增量包
   用 `packageSha256` 校验，失败删除重下一次，再失败报 `FFGUI_UPDATE_VERIFY`（全量包无哈希可
-  校验时跳过）。下载失败保留 `.partial` 供本次会话内再次检查时续传。响应体有 60s 空闲看门狗
-  （`DOWNLOAD_TIMEOUT_MS`，每收到数据重置，只限「多久没数据」不限总时长）：`openStream` 的
-  请求超时只覆盖响应头之前，响应头到达后连接挂起（代理/中间层静默丢包）由看门狗中止；失败
-  只处理一次（超时、流错误、pipeline 回调互斥），`downloadFailed` 清 `activeDownload` 并推
-  `FFGUI_UPDATE_NETWORK`，后续检查可重新下载/续传
+  校验时跳过）。下载失败或取消保留 `.partial` 供下次检查时续传。`openStream`（覆盖整条
+  重定向链的建连/响应头）与 `readBody`（JSON 响应体读取）均有 15s 墙上时钟硬超时
+  （`REQUEST_TIMEOUT_MS`），且 `readBody` 监听 `aborted` / `close` 防异常断连永久挂起；
+  下载响应体另有 60s 空闲看门狗（`DOWNLOAD_TIMEOUT_MS`，每收到数据重置，只限「多久没数据」
+  不限总时长）。各阶段超时、取消、流错误互斥且严格清理定时器并销毁请求/流
+- 取消：`cancelUpdate()`（IPC `ffgui:updater-cancel`）通过操作取消令牌 `activeOp` 中止
+  进行中的检查、清单拉取、增量链解析或安装包下载，立即销毁请求/流、清理定时器并广播
+  `state: 'none'`（不报 error）；在 `error` 态调用时将主进程状态复位为 `none`；在
+  `downloaded` 等非活跃态调用不破坏已下载待安装包。`checkForUpdates` 收尾仅复位属于本次
+  `op` 的状态，防止取消后立即重查出现并发竞态
 - 状态：`checking / available / downloading / downloaded / applying / error / none`，经
   `ffgui:updater-event` 广播所有窗口，payload 字段为 `state` 与可选的 `version` / `apply`
   (`delta|full`) / `progress` (0..1) / `error`（`FFGUI_UPDATE_NETWORK|VERIFY|BUSY|SPAWN`）
@@ -522,8 +527,10 @@ _cdp_debug.js       开发调试脚本（CDP 连渲染进程观察 video 加载�
   `spawn(已下载安装包, ['/S'], { detached: true, stdio: 'ignore' })`，在 `spawn` 事件后
   `unref()` 并 `app.quit()`（进程起不来则发 `FFGUI_UPDATE_SPAWN`，不退出）
 - 首页横幅（`html/index.html` + `html/js/index.js`）：紧凑一行、非弹窗，文案全部走
-  `updater.*`；`downloaded` 显示「立即重启更新 / 稍后」，点「稍后」记入 sessionStorage，
-  同一窗口会话内不再提示；`error` 只显示可读文案与关闭按钮，错误码仅进控制台
+  `updater.*` 与 `common.cancel`；`checking` / `available` / `downloading` 显示「取消」按钮
+  调 `updaterCancel()` 中止并收起横幅；`downloaded` 显示「立即重启更新 / 稍后」，点「稍后」
+  记入 sessionStorage，同一窗口会话内不再提示；`error` 只显示可读文案与关闭按钮，关闭时
+  同步调 `updaterCancel()` 清除主进程错误态，错误码仅进控制台
 
 ## 音轨与输出规则（修复后）
 

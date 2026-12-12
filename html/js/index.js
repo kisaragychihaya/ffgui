@@ -107,6 +107,7 @@
   const textEl = document.getElementById('update-banner-text');
   const btnApply = document.getElementById('update-banner-apply');
   const btnLater = document.getElementById('update-banner-later');
+  const btnCancel = document.getElementById('update-banner-cancel');
   const btnClose = document.getElementById('update-banner-close');
 
   // 已点「稍后」的版本：同一窗口会话内不再提示（下载好的包保留，重启后照常提示）
@@ -136,6 +137,7 @@
   function setActions(mode) {
     btnApply.classList.toggle('hidden', mode !== 'apply');
     btnLater.classList.toggle('hidden', mode !== 'apply');
+    if (btnCancel) btnCancel.classList.toggle('hidden', mode !== 'cancel');
     btnClose.classList.toggle('hidden', mode !== 'close');
   }
 
@@ -156,11 +158,13 @@
     let mode = '';
     if (state === 'checking') {
       message = t('updater.checking');
+      mode = 'cancel';
     } else if (state === 'available' || state === 'downloading') {
       const percent = Math.round(Math.min(1, Math.max(0, Number(payload.progress) || 0)) * 100);
       message = payload.apply === 'full'
         ? t('updater.downloadingFull', { version: payload.version || '', percent })
         : t('updater.downloading', { version: payload.version || '', percent });
+      mode = 'cancel';
     } else if (state === 'downloaded') {
       message = t('updater.downloaded', { version: payload.version || '' });
       mode = 'apply';
@@ -202,7 +206,36 @@
     render();
   });
 
-  btnClose.addEventListener('click', hideBanner);
+  if (btnCancel) {
+    btnCancel.addEventListener('click', async () => {
+      btnCancel.disabled = true;
+      try {
+        if (typeof ffgui.updaterCancel === 'function') {
+          const next = await ffgui.updaterCancel();
+          payload = next || { state: 'none' };
+          gotEvent = true;
+          render();
+        } else {
+          payload = { state: 'none' };
+          hideBanner();
+        }
+      } catch (err) {
+        console.error('[ffgui] 取消更新失败:', err);
+        payload = { state: 'none' };
+        hideBanner();
+      } finally {
+        btnCancel.disabled = false;
+      }
+    });
+  }
+
+  btnClose.addEventListener('click', () => {
+    if (payload && payload.state === 'error' && typeof ffgui.updaterCancel === 'function') {
+      ffgui.updaterCancel().catch(() => {});
+    }
+    payload = { state: 'none' };
+    hideBanner();
+  });
 
   ffgui.onUpdaterEvent((next) => {
     gotEvent = true;

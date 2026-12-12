@@ -151,10 +151,11 @@ contextBridge.exposeInMainWorld('ffgui', {
     return () => ipcRenderer.removeListener('ffgui:language-changed', listener);
   },
 
-  // 应用自动更新（仅 Windows 安装版）：检查更新 / 当前状态 / 立即安装 / 状态事件
+  // 应用自动更新（仅 Windows 安装版）：检查更新 / 当前状态 / 立即安装 / 取消 / 状态事件
   updaterCheck: () => ipcRenderer.invoke('ffgui:updater-check'),
   updaterState: () => ipcRenderer.invoke('ffgui:updater-state'),
   updaterApply: () => ipcRenderer.invoke('ffgui:updater-apply'),
+  updaterCancel: () => ipcRenderer.invoke('ffgui:updater-cancel'),
   onUpdaterEvent: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('ffgui:updater-event', listener);

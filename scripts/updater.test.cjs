@@ -1567,6 +1567,14 @@ test('error 态取消清空错误状态，downloaded 态取消不删除待安装
 
 // ---------- 首页更新横幅 UI 交互 ----------
 
+test('首页更新横幅：hidden 不被组件的 display:flex 覆盖', () => {
+  const css = fs.readFileSync(path.join(repo, 'html', 'css', 'style.css'), 'utf8');
+  const hiddenRule = css.match(/(?:^|\})\s*\.hidden\s*\{([^}]*)\}/);
+  assert.ok(hiddenRule, 'style.css 必须包含通用 hidden 规则');
+  assert.match(hiddenRule[1], /display:\s*none\s*!important/,
+    'hidden 必须优先于后声明的 update-banner / update-banner-close 显示规则');
+});
+
 function makeFakeDomEl() {
   const classes = new Set();
   const listeners = new Map();

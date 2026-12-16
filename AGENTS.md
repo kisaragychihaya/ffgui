@@ -8,7 +8,7 @@ FFGui 是基于 Electron 的桌面音视频工具箱（GUI for FFmpeg），LGPL-
 
 内置 ffmpeg 在主进程完成实际处理：能力探测（硬件加速/编码器/封装，带缓存）、文件对话框、spawn 子进程解析 `-progress`；渲染进程是纯静态 HTML/CSS/JS（原生 IIFE，无框架/无 TS/无打包器）。录屏采集与编码在渲染进程（系统选择器 + MediaRecorder），仅结果转 MP4 走 ffmpeg。
 
-- Electron 41、CommonJS、Node 22（CI）；打包用 Electron Forge 7（Windows NSIS / macOS zip / Linux deb+rpm）
+- Electron 45、CommonJS、Node 24（CI）；打包用 Electron Forge 8（Windows NSIS / macOS zip / Linux deb+rpm）
 - `.npmrc` 配 npmmirror 镜像；JS/HTML/CSS 压缩由 `packageAfterCopy` 钩子执行
 
 ## 目录地图（速览）

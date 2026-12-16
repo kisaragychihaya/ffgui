@@ -31,7 +31,7 @@ jobs:
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       # 光盘侧车缓存：源码 = native/ffgui-disc（在仓库内），键含源码与锁文件哈希，
       # 改动自动失效；产物是单文件自包含二进制，命中即跳过 Rust 安装与编译。
@@ -624,7 +624,7 @@ jobs:
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       # 光盘侧车缓存：同 x64 job，命中即跳过 Rust/clang 准备与编译
       - name: 恢复光盘侧车缓存
@@ -1116,7 +1116,7 @@ jobs:
       - name: 安装 Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
 
       # 光盘侧车缓存：同 windows 两个 job，命中即跳过 Rust 安装与编译
       - name: 恢复光盘侧车缓存

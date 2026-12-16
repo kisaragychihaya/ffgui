@@ -6,7 +6,8 @@
 
 ```
 index.js            主进程入口：BrowserWindow 1080x720（contextIsolation: true、
-                    nodeIntegration: false），ready 后依次调用 main/ffmpeg.registerIpc()、
+                    nodeIntegration: false），ready 后先调用 main/dialogPath.js 的
+                    installDialogPathMemory({ dialog, app })，再依次调用 main/ffmpeg.registerIpc()、
                     main/disc.registerDiscIpc()、main/theme（initTheme + registerThemeIpc）、
                     main/updater.init()；开发模式自动开 DevTools，打包后拦截
                     devtools-opened 强制关闭；窗口 close 在有任务执行时弹二次确认
@@ -145,6 +146,12 @@ main/i18n.js        界面多语言：加载 locales/<lng>.json 词典，t() 支
                     zh-CN / zh-TW / en / ja / ko；语言设置持久化到 config.json 的 language 字段
                     （system = 跟随系统）；IPC ffgui:i18n-sync（sendSync，预加载脚本同步取词典）与
                     ffgui:language-set（校验 → 持久化 → 广播 ffgui:language-changed，含新词典）
+main/dialogPath.js  文件对话框最近目录：installDialogPathMemory 在主进程 ready 后包装 dialog 的
+                    showOpenDialog / showSaveDialog（含 Sync）四个方法。未传 defaultPath 或只传
+                    相对文件名时从 userData/config.json 的 lastDialogDir 开始；显式绝对默认路径
+                    保持原样。成功选择/保存文件后记住所在目录（openDirectory 记住所选目录本身），
+                    读 → 合并 → 写回 config.json（保留 theme/language 等字段）；取消、对话框失败
+                    或历史目录已失效时不更新/不注入。每个 dialog 对象只包装一次
 preload/preload.js  contextBridge 暴露 window.ffgui：platform、versions、getCapabilities、
                     clearCapsCache、pickMediaFiles、pickDirectory、getPathForFile、convert、
                     cancelConvert、onConvertEvent、pickImageFiles、imgConvert、

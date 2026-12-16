@@ -1,6 +1,7 @@
 const { app, BrowserWindow, dialog } = require('electron');
 const path = require('path');
 const { t } = require('./main/i18n');
+const { installDialogPathMemory } = require('./main/dialogPath');
 
 // 真正退出（app.quit / 确认关闭 / 任务已收尾）时置位，close 拦截据此放行；
 // 新建窗口时复位，避免 macOS 关闭窗口后重新激活时仍处于「强制关闭」状态
@@ -96,6 +97,8 @@ if (!hasSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
+    // 文件对话框恢复“从上次目录开始”：Electron 43+ 默认目录策略改为下载目录
+    installDialogPathMemory({ dialog, app });
     // 多语言：先应用持久化语言设置（主进程报错与弹窗标题据此翻译），再注册切换 IPC
     const i18n = require('./main/i18n');
     i18n.init();

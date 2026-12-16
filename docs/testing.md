@@ -7,7 +7,8 @@
 `npm test` 跑 `scripts/regression.test.cjs` + `scripts/i18n.test.cjs` + `scripts/cdrip.test.cjs`
 + `scripts/cd-ui.test.cjs` + `scripts/record-ui.test.cjs` + `scripts/merge-ui.test.cjs`
 + `scripts/dub.test.cjs` + `scripts/dub-ui.test.cjs` + `scripts/imgconv.test.cjs`
-+ `scripts/updater.test.cjs` + `scripts/build-delta.test.cjs` + `scripts/taskgate.test.cjs`，生成独立
++ `scripts/updater.test.cjs` + `scripts/build-delta.test.cjs` + `scripts/taskgate.test.cjs`
++ `scripts/dialog-path.test.cjs`，生成独立
 临时媒体并自动清理；字幕配音（dub）的专项测试是 `scripts/dub.test.cjs`（主进程：引擎路径解析、
 ffmpeg 命令组装、字幕条目解析与时间轴
 换算、模型下载的 https/aria2 两条路径与内置 aria2c 路径解析——aria2 用注入的假 spawn，
@@ -94,6 +95,10 @@ true、第二次 finish 返回同一 Promise、finishing 后写分块被拒、`d
 任务真正落地才 resolve、任务拒绝释放时按 `timeoutMs` 超时放行、并发 shutdown 共享同一
 Promise 且只取消一次、`isBusy()` 抛错按空闲处理；dub 桩的 `isRunning` 恒为 false、只有
 `isBusy` 反映下载，确保下载中 taskgate 仍忙碌且取消会转调 `dub.cancelActive`。
+文件对话框最近目录（`dialog-path.test.cjs`）直接 require `main/dialogPath.js`，用真实临时目录 +
+假 dialog/app：验证首次无历史不注入且不改调用方 options、选择文件后合并写入 config.json 的
+`lastDialogDir`（保留 theme/language）、取消不覆盖、保存对话框相对文件名拼到最近目录而显式
+绝对默认路径保持、保存/目录选择后更新、同步接口、失效历史目录不注入、重复安装不二次包装。
 `regression.test.cjs` 另覆盖：preload `pathToFileUrl` 经同步 IPC 委托主进程
 `pathToFileURL`，对 Windows/POSIX 空格、中文、`#/?%` 正确百分号编码；抓帧失败保留旧 PNG、
 成功才换入、取消 kill 实际子进程；录屏转 MP4 的 `-n`；五语言运行时 pak 裁剪；单实例锁与

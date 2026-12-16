@@ -109,7 +109,7 @@ npm run make       # build installers (Windows: NSIS / macOS: zip / Linux: deb, 
 
 ## Tech stack
 
-- Electron 41, no frontend framework and no bundler: the renderer is plain HTML / CSS / JS
+- Electron 45, no frontend framework and no bundler: the renderer is plain HTML / CSS / JS
 - The main process probes and caches FFmpeg capabilities, opens file dialogs, spawns ffmpeg and
   parses its `-progress` output
 - Disc extraction runs in a Rust sidecar using freemkv-engine to read discs and remux losslessly;

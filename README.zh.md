@@ -82,7 +82,7 @@ npm run make       # 生成安装包（Windows: NSIS / macOS: zip / Linux: deb�
 
 ## 技术栈
 
-- Electron 41，无前端框架、无打包器：渲染层为原生 HTML / CSS / JS
+- Electron 45，无前端框架、无打包器：渲染层为原生 HTML / CSS / JS
 - 主进程负责 ffmpeg 能力探测与缓存、文件对话框、spawn ffmpeg 并解析 `-progress` 进度输出
 - 光盘抓取由 Rust 侧车调用 freemkv-engine 完成读盘与无损封装，FFmpeg 负责后续转码
 - 渲染进程通过 preload 的 contextBridge 访问受限 IPC API（contextIsolation 开启）

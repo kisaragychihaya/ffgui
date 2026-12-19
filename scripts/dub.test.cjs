@@ -703,6 +703,9 @@ test('任务校验：白名单字段与错误码', () => {
     backend: 'auto',
     container: 'same',
     variant: '',
+    voiceMode: 'preset',
+    refAudio: '',
+    refText: '',
     speaker: 'Vivian',
     mix: false,
     mixVolumeDb: 0,
@@ -770,6 +773,53 @@ test('说话人：九个固定名字、默认 Vivian，非法值回默认而不�
   }
   assert.equal(dub.normalizeSpeaker('eric'), 'Eric');
   assert.equal(dub.normalizeSpeaker('unknown'), 'Vivian');
+});
+
+test('声音克隆纯函数：base 模型文件名、模型模式归一、ModelScope 回退、参考音频参数与校验', () => {
+  assert.equal(dub.talkerFileName('Q8_0', 'base'), 'qwen-talker-1.7b-base-Q8_0.gguf');
+  assert.equal(dub.talkerFileName('Q4_K_M', 'base'), 'qwen-talker-1.7b-base-Q4_K_M.gguf');
+  assert.equal(dub.talkerFileName('Q8_0', 'customvoice'), 'qwen-talker-1.7b-customvoice-Q8_0.gguf');
+  assert.equal(dub.normalizeModelMode('base'), 'base');
+  assert.equal(dub.normalizeModelMode('customvoice'), 'customvoice');
+  assert.equal(dub.normalizeModelMode('unknown'), 'customvoice');
+  assert.equal(
+    dub.resolveModelDownload(dub.talkerFileName('Q4_K_M', 'base'), 'modelscope'),
+    'https://hf-mirror.com/Serveurperso/Qwen3-TTS-GGUF/resolve/main/qwen-talker-1.7b-base-Q4_K_M.gguf',
+  );
+
+  const args = dub.buildRefAudioArgs({ input: '/tmp/ref.mp3', outPath: '/tmp/ref_voice.wav' });
+  assert.ok(args.includes('-vn'));
+  assert.equal(args[args.indexOf('-map') + 1], '0:a:0');
+  assert.equal(args[args.indexOf('-t') + 1], String(dub.MAX_REF_AUDIO_SEC));
+  assert.equal(args[args.indexOf('-c:a') + 1], 'pcm_s16le');
+  assert.equal(args[args.indexOf('-ar') + 1], '24000');
+  assert.equal(args[args.indexOf('-ac') + 1], '1');
+  assert.ok(args.includes('-n'));
+  assert.equal(args[args.indexOf('-progress') + 1], 'pipe:1');
+  assert.equal(args[args.length - 1], '/tmp/ref_voice.wav');
+  assert.throws(() => dub.buildRefAudioArgs({ input: '', outPath: '/tmp/a.wav' }),
+    (err) => err.code === 'FFGUI_DUB_INVALID_JOB');
+  assert.throws(() => dub.buildRefAudioArgs({ input: '/tmp/a.mp3', outPath: '' }),
+    (err) => err.code === 'FFGUI_DUB_INVALID_JOB');
+
+  const cloneJob = dub.validateDubJob({
+    id: 'clone_1',
+    video: '/v/a.mp4',
+    subtitle: '/v/a.srt',
+    voiceMode: 'clone',
+    refAudio: '  /r/ref.wav  ',
+    refText: `  ${'字'.repeat(600)}  `,
+  });
+  assert.equal(cloneJob.voiceMode, 'clone');
+  assert.equal(cloneJob.refAudio, '/r/ref.wav');
+  assert.equal(cloneJob.refText.length, dub.MAX_REF_TEXT_CHARS);
+
+  assert.throws(() => dub.validateDubJob({
+    id: 'clone_bad', video: '/v/a.mp4', subtitle: '/v/a.srt', voiceMode: 'magic',
+  }), (err) => err.code === 'FFGUI_DUB_INVALID_JOB');
+  assert.throws(() => dub.validateDubJob({
+    id: 'clone_no_ref', video: '/v/a.mp4', subtitle: '/v/a.srt', voiceMode: 'clone', refAudio: '   ',
+  }), (err) => err.code === 'FFGUI_DUB_INVALID_JOB');
 });
 
 // ---------- 服务层（vm 加载 + 假引擎 + mock spawn） ----------
@@ -875,6 +925,11 @@ function loadService(options = {}) {
     fs.writeFileSync(path.join(modelsDir, dub.talkerFileName(variant)), 'gguf');
     fs.writeFileSync(path.join(modelsDir, dub.tokenizerFileName(variant)), 'gguf');
   }
+  if (options.baseVariant) {
+    fs.writeFileSync(path.join(modelsDir, dub.talkerFileName(options.baseVariant, 'base')), 'gguf');
+    const tokPath = path.join(modelsDir, dub.tokenizerFileName(options.baseVariant));
+    if (!fs.existsSync(tokPath)) fs.writeFileSync(tokPath, 'gguf');
+  }
   // 假引擎二进制
   const enginePath = path.join(root, 'tts-server-mock');
   if (options.enginePresent !== false) fs.writeFileSync(enginePath, '');
@@ -882,6 +937,8 @@ function loadService(options = {}) {
   const spawned = [];
   const events = [];
   const speechRequests = [];
+  const voiceRequests = [];
+  const deletedVoices = [];
   const writtenFiles = [];
   const servers = [];
   // 本任务 mock 写出的成品/中间文件（绝对路径），用于区分"源探测"与"成品回探"
@@ -896,10 +953,12 @@ function loadService(options = {}) {
   };
 
   // 引擎桩：按 --port 在本机监听，模拟 tts-server 的 /health、/v1/models、
-  // /v1/audio/speech
+  // /v1/audio/voices 与 /v1/audio/speech
   function startFakeEngine(argv) {
     const portIdx = argv.indexOf('--port');
     const port = Number(argv[portIdx + 1]);
+    const modelArg = String(argv[argv.indexOf('--model') + 1] || '');
+    const isBase = modelArg.includes('-base-');
     const server = http.createServer((req, res) => {
       if (req.method === 'GET' && req.url === '/health') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -911,14 +970,48 @@ function loadService(options = {}) {
         res.end(JSON.stringify({ object: 'list', data: [{ id: 'ffgui-dub', object: 'model' }] }));
         return;
       }
-      // 说话人表：默认回真实 GGUF 的九个名字；用例可用 options.voices 覆盖
-      // （模拟上游增删/改名），验证动态下发与归一放行
+      // 说话人表：customvoice 默认回九个名字，base 模型无内置说话人
       if (req.method === 'GET' && req.url === '/v1/audio/voices') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (isBase) {
+          res.end(JSON.stringify({ voices: [] }));
+          return;
+        }
         const names = Array.isArray(options.voices)
           ? options.voices
           : ['serena', 'vivian', 'uncle_fu', 'ryan', 'aiden', 'ono_anna', 'sohee', 'eric', 'dylan'];
         res.end(JSON.stringify({ voices: names.map((name) => ({ name, kind: 'speaker' })) }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/v1/audio/voices') {
+        const chunks = [];
+        req.on('data', (chunk) => chunks.push(chunk));
+        req.on('end', () => {
+          let body = null;
+          try {
+            body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          } catch {
+            body = null;
+          }
+          voiceRequests.push({ body, headers: req.headers, isBase });
+          if (typeof options.onRegisterVoice === 'function') {
+            options.onRegisterVoice({ body, res, isBase, request: req });
+            return;
+          }
+          if (!isBase) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { message: 'voice registration is only valid for base models' } }));
+            return;
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ name: body && body.name, status: 'registered' }));
+        });
+        return;
+      }
+      if (req.method === 'DELETE' && req.url && req.url.startsWith('/v1/audio/voices/')) {
+        deletedVoices.push(req.url.slice('/v1/audio/voices/'.length));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'deleted' }));
         return;
       }
       if (req.method === 'POST' && req.url === '/v1/audio/speech') {
@@ -1064,8 +1157,12 @@ function loadService(options = {}) {
         }
       }
       try {
-        fs.writeFileSync(output, 'ffmpeg-output');
-        producedOutputs.add(path.resolve(output));
+        if (path.basename(output) === 'ref_voice.wav') {
+          fs.writeFileSync(output, options.refWavBytes || wavBytes(4096));
+        } else {
+          fs.writeFileSync(output, 'ffmpeg-output');
+          producedOutputs.add(path.resolve(output));
+        }
       } catch (err) {
         child.stderr.emit('data', Buffer.from(String(err.message)));
         child.emit('close', 1);
@@ -1161,6 +1258,8 @@ function loadService(options = {}) {
     events,
     spawned,
     speechRequests,
+    voiceRequests,
+    deletedVoices,
     writtenFiles,
     servers,
     cleanup: () => service.dispose(),
@@ -2336,5 +2435,176 @@ test('模型下载：macOS 打包态命中 resources/bin/aria2/aria2c（整目�
     assert.equal(call.cmd, packedExe, 'macOS 应使用 resources/bin/aria2/aria2c');
     assert.equal(call.args.includes('--version'), false, '内置二进制不跑探针');
   }
+  h.cleanup();
+});
+
+// ---------- 声音克隆（base 模型 + /v1/audio/voices） ----------
+
+test('声音克隆：参考音频转换 -> 启动 base 引擎 -> 注册音色 -> 合成 -> 释放音色', async () => {
+  const h = loadService({ variant: null, baseVariant: 'Q8_0' });
+  const dir = tempDir();
+  const video = path.join(dir, 'movie.mp4');
+  const refAudio = path.join(dir, 'speaker.mp3');
+  fs.writeFileSync(video, 'video');
+  fs.writeFileSync(refAudio, 'audio');
+  const subtitle = writeSubtitleFile(dir, [
+    { startMs: 0, endMs: 1000, text: '你好' },
+    { startMs: 2000, endMs: 3000, text: '世界' },
+  ]);
+
+  const result = await h.service.start(h.sender, {
+    id: 'job-clone-1',
+    video,
+    subtitle,
+    language: 'chinese',
+    voiceMode: 'clone',
+    refAudio,
+    refText: '这是参考台词',
+    variant: 'Q8_0',
+  });
+  assert.equal(result.cancelled, false);
+  assert.equal(result.error, undefined);
+  assert.ok(fs.existsSync(result.output));
+
+  // 事件阶段包含 clone -> synthesize -> assemble -> mux
+  const types = h.types();
+  assert.ok(types.indexOf('phase:clone') < types.indexOf('phase:synthesize'));
+  assert.ok(types.indexOf('phase:synthesize') < types.indexOf('phase:assemble'));
+
+  // 引擎加载的是 base talker
+  const engineCalls = h.spawned.filter((record) => record.cmd !== 'ffmpeg-mock');
+  assert.equal(engineCalls.length, 1);
+  assert.ok(engineCalls[0].args[engineCalls[0].args.indexOf('--model') + 1].endsWith('qwen-talker-1.7b-base-Q8_0.gguf'));
+
+  // 注册音色请求包含 wav_b64 与 ref_text
+  assert.equal(h.voiceRequests.length, 1);
+  assert.equal(h.voiceRequests[0].body.name, dub.CLONE_VOICE_NAME);
+  assert.equal(h.voiceRequests[0].body.ref_text, '这是参考台词');
+  assert.ok(typeof h.voiceRequests[0].body.wav_b64 === 'string' && h.voiceRequests[0].body.wav_b64.length > 0);
+  assert.equal(h.voiceRequests[0].headers.accept, 'application/json');
+
+  // 合成请求携带克隆音色名
+  assert.equal(h.speechRequests.length, 2);
+  for (const req of h.speechRequests) {
+    assert.equal(req.body.voice, dub.CLONE_VOICE_NAME);
+    assert.equal(req.body.seed, 0);
+  }
+
+  // 任务完成后释放克隆音色并清理缓存
+  assert.deepEqual(h.deletedVoices, [dub.CLONE_VOICE_NAME]);
+  assert.equal(fs.existsSync(path.join(h.userData, 'dub-cache', 'job-clone-1')), false);
+  h.cleanup();
+});
+
+test('声音克隆：预检缺失参考音频、缺 base 模型、音频过短、注册失败均有清晰错误码', async () => {
+  const dir = tempDir();
+  const video = path.join(dir, 'movie.mp4');
+  const refAudio = path.join(dir, 'ref.wav');
+  fs.writeFileSync(video, 'video');
+  fs.writeFileSync(refAudio, 'audio');
+  const subtitle = writeSubtitleFile(dir, [{ startMs: 0, endMs: 1000, text: 'A' }]);
+
+  // 1) 参考音频不存在
+  const missingRef = loadService({ variant: null, baseVariant: 'Q8_0' });
+  await assert.rejects(
+    () => missingRef.service.start(missingRef.sender, {
+      id: 'clone-missing-ref', video, subtitle, voiceMode: 'clone', refAudio: path.join(dir, 'nope.wav'),
+    }),
+    (err) => err.code === 'FFGUI_DUB_REF_AUDIO',
+  );
+  missingRef.cleanup();
+
+  // 2) 只有 customvoice 没下载 base 模型
+  const noBase = loadService({ variant: 'Q8_0' });
+  const r2 = await noBase.service.start(noBase.sender, {
+    id: 'clone-no-base', video, subtitle, voiceMode: 'clone', refAudio,
+  });
+  assert.equal(r2.error.code, 'FFGUI_DUB_NO_MODEL');
+  assert.equal(r2.error.message, ZH_DUB.errNoBaseModel);
+  noBase.cleanup();
+
+  // 3) 参考音频过短（小于 80ms / 3840 字节）
+  const tooShort = loadService({ variant: null, baseVariant: 'Q8_0', refWavBytes: wavBytes(16) });
+  const r3 = await tooShort.service.start(tooShort.sender, {
+    id: 'clone-short', video, subtitle, voiceMode: 'clone', refAudio,
+  });
+  assert.equal(r3.error.code, 'FFGUI_DUB_REF_AUDIO');
+  assert.equal(r3.error.message, ZH_DUB.errRefAudioInvalid);
+  tooShort.cleanup();
+
+  // 4) 引擎拒绝注册克隆音色
+  const regFail = loadService({
+    variant: null,
+    baseVariant: 'Q8_0',
+    onRegisterVoice: ({ res }) => {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'boom' } }));
+    },
+  });
+  const r4 = await regFail.service.start(regFail.sender, {
+    id: 'clone-reg-fail', video, subtitle, voiceMode: 'clone', refAudio,
+  });
+  assert.equal(r4.error.code, 'FFGUI_DUB_VOICE_CLONE');
+  assert.match(r4.error.message, /boom/);
+  assert.deepEqual(regFail.deletedVoices, [], '注册失败不应发 DELETE');
+  regFail.cleanup();
+});
+
+test('引擎切换：preset 与 clone 间自动重启引擎，base 运行时 speakers 缓存不被清空', async () => {
+  const h = loadService({ variant: 'Q8_0', baseVariant: 'Q8_0', voices: ['serena', 'vivian', 'nova'] });
+  const dir = tempDir();
+  const video = path.join(dir, 'movie.mp4');
+  const refAudio = path.join(dir, 'ref.wav');
+  fs.writeFileSync(video, 'video');
+  fs.writeFileSync(refAudio, 'audio');
+  const subtitle = writeSubtitleFile(dir, [{ startMs: 0, endMs: 1000, text: 'A' }]);
+
+  // 1) preset -> customvoice
+  await h.service.start(h.sender, { id: 'sw-1', video, subtitle, speaker: 'Vivian' });
+  const st1 = await h.service.status();
+  assert.equal(st1.engine.modelMode, 'customvoice');
+  assert.deepEqual([...st1.speakers], ['serena', 'vivian', 'nova']);
+
+  // 2) clone -> 重启为 base，且 speakers 不被空列表覆盖
+  await h.service.start(h.sender, { id: 'sw-2', video, subtitle, voiceMode: 'clone', refAudio });
+  const st2 = await h.service.status();
+  assert.equal(st2.engine.modelMode, 'base');
+  assert.deepEqual([...st2.speakers], ['serena', 'vivian', 'nova']);
+
+  // 3) 切回 preset -> 重启为 customvoice
+  await h.service.start(h.sender, { id: 'sw-3', video, subtitle, speaker: 'Serena' });
+  const engineCalls = h.spawned.filter((record) => record.cmd !== 'ffmpeg-mock');
+  assert.equal(engineCalls.length, 3);
+  assert.ok(engineCalls[0].args[engineCalls[0].args.indexOf('--model') + 1].includes('-customvoice-'));
+  assert.ok(engineCalls[1].args[engineCalls[1].args.indexOf('--model') + 1].includes('-base-'));
+  assert.ok(engineCalls[2].args[engineCalls[2].args.indexOf('--model') + 1].includes('-customvoice-'));
+  assert.equal(engineCalls[0].child.killed, true);
+  assert.equal(engineCalls[1].child.killed, true);
+  h.cleanup();
+});
+
+test('模型下载：已有同变体 tokenizer 时下载 base 模型会跳过 tokenizer', async () => {
+  const urls = [];
+  const body = Buffer.from('base-talker-body');
+  const httpsStub = fakeHttps((url, opts, cb) => {
+    urls.push(url);
+    cb(fakeResponse({ statusCode: 200, headers: { 'content-length': String(body.length) }, chunks: [body] }));
+  });
+  // 已存在 customvoice Q8_0（含 tokenizer Q8_0）
+  const h = loadService({ variant: 'Q8_0', https: httpsStub });
+  const before = await h.service.status();
+  assert.equal(before.models.customvoice.present, true);
+  assert.equal(before.models.base.present, false);
+
+  const result = await h.service.download(h.sender, 'Q8_0', 'official', 'base');
+  assert.equal(result.cancelled, false);
+  assert.equal(result.modelMode, 'base');
+  assert.equal(urls.length, 1, '已存在的同变体 tokenizer 不应重复下载');
+  assert.ok(urls[0].endsWith(dub.talkerFileName('Q8_0', 'base')));
+
+  const after = await h.service.status();
+  assert.equal(after.models.customvoice.present, true);
+  assert.equal(after.models.base.present, true);
+  assert.equal(after.models.base.variant, 'Q8_0');
   h.cleanup();
 });

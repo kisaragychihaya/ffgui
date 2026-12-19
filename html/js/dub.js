@@ -17,6 +17,13 @@
 
   // 模型变体 / 下载源 / 推理后端 / 输出容器：与主进程白名单一一对应
   const VARIANTS = ['Q8_0', 'Q4_K_M'];
+  const VOICE_MODES = ['preset', 'clone'];
+  const MAX_REF_TEXT_CHARS = 500;
+  // 参考音频扩展名：仅用于克隆区域拖放分流，支持音视频文件（主进程取首条音轨）
+  const REF_AUDIO_EXTS = new Set([
+    'wav', 'mp3', 'flac', 'm4a', 'aac', 'ogg', 'opus', 'wma',
+    'mp4', 'mkv', 'mov', 'webm',
+  ]);
   // 下载源与 main/dub.js 的 MIRROR_MODES 一一对应（ModelScope 缺 Q4_K_M 时主进程
   // 自动回退 hf-mirror，渲染层不必区分）
   const MIRRORS = ['official', 'hfmirror', 'modelscope'];
@@ -78,6 +85,25 @@
 
   function isVideoPath(filePath) {
     return VIDEO_EXTS.has(extOf(filePath));
+  }
+
+  function isRefAudioPath(filePath) {
+    return REF_AUDIO_EXTS.has(extOf(filePath));
+  }
+
+  function modelModeOf(voiceMode) {
+    return voiceMode === 'clone' ? 'base' : 'customvoice';
+  }
+
+  function modelReadyForMode(status, voiceMode) {
+    if (!status || status.state === 'missing-engine') return false;
+    const models = status.models && typeof status.models === 'object' ? status.models : null;
+    const mode = modelModeOf(voiceMode);
+    if (models && (models.customvoice || models.base)) {
+      const info = models[mode];
+      return Boolean(info && info.present);
+    }
+    return voiceMode !== 'clone' && status.state === 'ok';
   }
 
   // 毫秒 -> mm:ss（超过一小时才显示 h:mm:ss），与字幕时间戳的阅读习惯一致
@@ -160,13 +186,22 @@
     if (!job || typeof job !== 'object') return [t('dub.logic.errJob')];
     const errors = [];
     const allowedSpeakers = Array.isArray(speakers) && speakers.length > 0 ? speakers : SPEAKERS;
+    const voiceMode = job.voiceMode === undefined ? 'preset' : job.voiceMode;
     if (typeof job.video !== 'string' || job.video === '') errors.push(t('dub.logic.errVideo'));
     if (typeof job.subtitle !== 'string' || job.subtitle === '') errors.push(t('dub.logic.errSubtitle'));
     if (typeof job.language !== 'string' || job.language === '') errors.push(t('dub.logic.errLanguage'));
     if (!BACKENDS.includes(job.backend)) errors.push(t('dub.logic.errBackend'));
     if (!CONTAINERS.includes(job.container)) errors.push(t('dub.logic.errContainer'));
     if (!VARIANTS.includes(job.variant)) errors.push(t('dub.logic.errVariant'));
-    if (!allowedSpeakers.includes(job.speaker)) errors.push(t('dub.logic.errSpeaker'));
+    if (!VOICE_MODES.includes(voiceMode)) {
+      errors.push(t('dub.logic.errVoiceMode'));
+    } else if (voiceMode === 'clone') {
+      if (typeof job.refAudio !== 'string' || job.refAudio.trim() === '') {
+        errors.push(t('dub.logic.errRefAudio'));
+      }
+    } else if (!allowedSpeakers.includes(job.speaker)) {
+      errors.push(t('dub.logic.errSpeaker'));
+    }
     // 混音选项：mix 必须是布尔（读复选框得到，非布尔说明调用方传错类型），
     // 只有勾选混音时音量才有意义、才校验区间（主进程另有归一，这里拦在提交前）
     if (typeof job.mix !== 'boolean') {
@@ -182,12 +217,19 @@
 
   // 构造提交给主进程的任务（只含数据，不含任何命令片段）
   function buildDubJob(options) {
+    const voiceMode = VOICE_MODES.includes(options.voiceMode) ? options.voiceMode : 'preset';
+    const isClone = voiceMode === 'clone';
     return {
       id: options.id || null,
       video: options.video,
       subtitle: options.subtitle,
       language: options.language,
       speaker: options.speaker,
+      voiceMode,
+      refAudio: isClone && typeof options.refAudio === 'string' ? options.refAudio.trim() : '',
+      refText: isClone && typeof options.refText === 'string'
+        ? options.refText.trim().slice(0, MAX_REF_TEXT_CHARS)
+        : '',
       backend: options.backend,
       container: options.container,
       variant: options.variant,
@@ -232,7 +274,15 @@
     downloadTrack: $('download-track'),
     downloadBar: $('download-bar'),
     language: $('sel-language'),
+    voiceMode: $('sel-voice-mode'),
+    speakerField: $('speaker-field'),
     speaker: $('sel-speaker'),
+    speakerHint: $('speaker-hint'),
+    cloneBox: $('clone-box'),
+    refAudioPath: $('ref-audio-path'),
+    pickRefAudio: $('btn-pick-ref-audio'),
+    clearRefAudio: $('btn-clear-ref-audio'),
+    refText: $('txt-ref-text'),
     backend: $('sel-backend'),
     container: $('sel-container'),
     mix: $('chk-mix'),
@@ -251,6 +301,8 @@
   const state = {
     video: null,
     subtitle: null,
+    refAudio: null,
+    variantTouched: false,
     cues: [],
     subtitleDurationMs: 0,
     status: null,          // dubStatus() 结果
@@ -288,6 +340,7 @@
   };
 
   const PHASE_KEYS = {
+    clone: 'dub.phaseClone',
     synthesize: 'dub.phaseSynthesize',
     assemble: 'dub.phaseAssemble',
     mux: 'dub.phaseMux',
@@ -527,22 +580,39 @@
     const status = state.status || {};
     const engine = status.engine && typeof status.engine === 'object' ? status.engine : {};
     const models = status.models && typeof status.models === 'object' ? status.models : {};
+    const voiceMode = currentVoiceMode();
+    const modelMode = modelModeOf(voiceMode);
+    const modeInfo = currentModeModelInfo();
 
     if (status.state === 'missing-engine') {
       els.engineWarning.textContent = t('dub.warnMissingEngine');
       els.engineWarning.classList.remove('hidden');
       els.modelBox.classList.add('hidden');
-    } else if (status.state === 'no-model') {
+    } else if (!modeReady()) {
       els.engineWarning.classList.add('hidden');
       els.modelBox.classList.remove('hidden');
-      els.engineStatus.textContent = t('dub.warnNoModel');
+      els.engineStatus.textContent = voiceMode === 'clone'
+        ? t('dub.warnNoBaseModel')
+        : t('dub.warnNoModel');
+      // 另一模式已下载某个变体时，默认把下拉切到同变体以便复用 tokenizer
+      if (!state.variantTouched) {
+        const otherMode = modelMode === 'base' ? 'customvoice' : 'base';
+        const otherInfo = models[otherMode];
+        if (otherInfo && otherInfo.present && VARIANTS.includes(otherInfo.variant)) {
+          els.variant.value = otherInfo.variant;
+        }
+      }
     } else {
       els.engineWarning.classList.add('hidden');
       els.modelBox.classList.add('hidden');
       const parts = [engine.running ? t('dub.engineRunning') : t('dub.engineInstalled')];
       if (engine.version) parts.push(t('dub.engineVersion', { version: String(engine.version) }));
       if (engine.backend) parts.push(t('dub.engineBackend', { backend: String(engine.backend) }));
-      if (models.variant) parts.push(t('dub.engineModel', { variant: String(models.variant) }));
+      const activeVariant = (modeInfo && modeInfo.variant) || models.variant;
+      if (activeVariant) {
+        const label = modelMode === 'base' ? `Base ${activeVariant}` : `CustomVoice ${activeVariant}`;
+        parts.push(t('dub.engineModel', { variant: label }));
+      }
       els.engineStatus.textContent = parts.join(' · ');
     }
     renderDownload();
@@ -645,7 +715,49 @@
     else els.speaker.value = list.includes(DEFAULT_SPEAKER) ? DEFAULT_SPEAKER : list[0];
   }
 
+  function renderVoiceMode() {
+    const isClone = currentVoiceMode() === 'clone';
+    els.speakerField.classList.toggle('hidden', isClone);
+    els.speakerHint.classList.toggle('hidden', isClone);
+    els.cloneBox.classList.toggle('hidden', !isClone);
+    if (state.refAudio) {
+      els.refAudioPath.textContent = baseName(state.refAudio);
+      els.refAudioPath.title = state.refAudio;
+      els.refAudioPath.classList.remove('empty');
+      els.clearRefAudio.classList.remove('hidden');
+    } else {
+      els.refAudioPath.textContent = t('dub.phNoRefAudio');
+      els.refAudioPath.removeAttribute('title');
+      els.refAudioPath.classList.add('empty');
+      els.clearRefAudio.classList.add('hidden');
+    }
+  }
+
+  function setRefAudio(filePath) {
+    state.refAudio = filePath ? String(filePath) : null;
+    renderVoiceMode();
+    updateButtons();
+  }
+
   // ---------- 校验与按钮 ----------
+  function currentVoiceMode() {
+    const value = els.voiceMode ? String(els.voiceMode.value || '') : 'preset';
+    return VOICE_MODES.includes(value) ? value : 'preset';
+  }
+
+  function currentModelMode() {
+    return modelModeOf(currentVoiceMode());
+  }
+
+  function currentModeModelInfo() {
+    const models = state.status && state.status.models && typeof state.status.models === 'object'
+      ? state.status.models
+      : null;
+    if (!models) return null;
+    const info = models[currentModelMode()];
+    return info && typeof info === 'object' ? info : null;
+  }
+
   function currentLanguage() {
     return els.language.value ? String(els.language.value) : '';
   }
@@ -676,15 +788,22 @@
   }
 
   function currentJob() {
+    const modeInfo = currentModeModelInfo();
+    const jobVariant = (modeInfo && modeInfo.present && VARIANTS.includes(modeInfo.variant))
+      ? modeInfo.variant
+      : currentVariant();
     return buildDubJob({
       id: state.jobId,
       video: state.video,
       subtitle: state.subtitle,
       language: currentLanguage(),
       speaker: currentSpeaker(),
+      voiceMode: currentVoiceMode(),
+      refAudio: state.refAudio,
+      refText: els.refText ? els.refText.value : '',
       backend: els.backend.value,
       container: els.container.value,
-      variant: currentVariant(),
+      variant: jobVariant,
       mix: currentMix(),
       mixVolumeDb: currentMixVolume(),
     });
@@ -698,12 +817,12 @@
     return errors;
   }
 
-  function engineReady() {
-    return !!(state.statusLoaded && !state.statusError && state.status && state.status.state === 'ok');
+  function modeReady() {
+    return Boolean(state.statusLoaded && !state.statusError && modelReadyForMode(state.status, currentVoiceMode()));
   }
 
   function canStart() {
-    return engineReady() && jobErrors().length === 0;
+    return modeReady() && jobErrors().length === 0;
   }
 
   function updateStartHint() {
@@ -728,8 +847,10 @@
       els.startHint.textContent = t('dub.hintEngineMissing');
       return;
     }
-    if (status.state === 'no-model') {
-      els.startHint.textContent = t('dub.hintNoModel');
+    if (!modeReady()) {
+      els.startHint.textContent = currentVoiceMode() === 'clone'
+        ? t('dub.hintNoBaseModel')
+        : t('dub.hintNoModel');
       return;
     }
     const errors = jobErrors();
@@ -753,18 +874,22 @@
     const status = state.status || {};
     const busy = state.running || state.busy;
     const downloading = !!state.downloading;
+    const ready = modeReady();
     els.pickVideo.disabled = busy;
     els.pickSubtitle.disabled = busy || downloading;
     els.variant.disabled = busy || downloading;
     els.mirror.disabled = busy || downloading;
     els.language.disabled = busy;
-    // 说话人由已下载的模型决定：引擎未就绪（没装引擎 / 模型还没下载完）时没有可用的
-    // 音色列表，先禁用；任务进行中也锁住，避免中途改动与实际合成不一致
-    els.speaker.disabled = busy || !engineReady();
+    els.voiceMode.disabled = busy || downloading;
+    // 说话人由已下载的 customvoice 模型决定：引擎未就绪或切到克隆模式时禁用
+    els.speaker.disabled = busy || !ready || currentVoiceMode() !== 'preset';
+    els.pickRefAudio.disabled = busy || downloading;
+    els.clearRefAudio.disabled = busy || downloading;
+    els.refText.disabled = busy;
     els.backend.disabled = busy;
     els.container.disabled = busy;
     els.mix.disabled = busy;
-    els.download.disabled = busy || downloading || status.state !== 'no-model';
+    els.download.disabled = busy || downloading || status.state === 'missing-engine' || ready;
     els.cancelDownload.disabled = busy;
     els.start.disabled = busy || downloading || !canStart();
     els.cancel.classList.toggle('hidden', !state.running);
@@ -962,7 +1087,7 @@
     els.download.disabled = true;
     setDownloadMsg('dub.downloadStarting');
     try {
-      await window.ffgui.dubDownloadModel(currentVariant(), currentMirror());
+      await window.ffgui.dubDownloadModel(currentVariant(), currentMirror(), currentModelMode());
     } catch (err) {
       setDownloadMsg('dub.downloadError', { error: errText(err) });
       log(t('dub.logDownloadFailed', { error: errText(err) }), 'error');
@@ -976,6 +1101,24 @@
     window.ffgui.dubCancelDownload();
   });
 
+  els.pickRefAudio.addEventListener('click', async () => {
+    if (state.running || state.busy || state.downloading) return;
+    const filePath = await window.ffgui.dubPickRefAudio();
+    if (!filePath || state.running || state.busy || state.downloading) return;
+    setRefAudio(filePath);
+  });
+  els.clearRefAudio.addEventListener('click', () => {
+    if (state.running || state.busy || state.downloading) return;
+    setRefAudio(null);
+  });
+  els.refText.addEventListener('input', updateButtons);
+
+  els.voiceMode.addEventListener('change', () => {
+    renderEngine();
+    renderVoiceMode();
+    updateButtons();
+  });
+
   els.start.addEventListener('click', startJob);
   els.cancel.addEventListener('click', () => {
     if (!state.jobId) return;
@@ -984,9 +1127,13 @@
     log(t('dub.logCancelRequested'));
   });
 
-  for (const el of [els.language, els.speaker, els.backend, els.container, els.variant]) {
+  for (const el of [els.language, els.speaker, els.backend, els.container]) {
     el.addEventListener('change', updateButtons);
   }
+  els.variant.addEventListener('change', () => {
+    state.variantTouched = true;
+    updateButtons();
+  });
 
   // 混音开关与配音音量：开关决定音量输入是否可用；音量输入在键入时只刷新按钮与提示，
   // 失焦/回车（change）时才把钳制后的值写回输入框（填 99 会变成 12），不打断输入过程
@@ -1033,6 +1180,28 @@
     }
   });
 
+  els.cloneBox.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    if (!state.running && !state.busy && !state.downloading) els.cloneBox.classList.add('drag-over');
+  });
+  els.cloneBox.addEventListener('dragleave', (e) => {
+    if (!els.cloneBox.contains(e.relatedTarget)) {
+      els.cloneBox.classList.remove('drag-over');
+    }
+  });
+  els.cloneBox.addEventListener('drop', (e) => {
+    e.preventDefault();
+    els.cloneBox.classList.remove('drag-over');
+    if (state.running || state.busy || state.downloading) return;
+    for (const file of e.dataTransfer.files) {
+      const filePath = window.ffgui.getPathForFile(file);
+      if (filePath && isRefAudioPath(filePath)) {
+        setRefAudio(filePath);
+        return;
+      }
+    }
+  });
+
   // 任务进行中阻止离开页面（beforeunload 无对话框，仅拦截卸载）
   window.addEventListener('beforeunload', (e) => {
     if (state.running) {
@@ -1053,6 +1222,7 @@
       renderDownload();
       renderLanguages();
       renderSpeakers();
+      renderVoiceMode();
       renderStatus();
       renderOutput();
       updateButtons();
@@ -1066,6 +1236,7 @@
   renderSource();
   renderDownload();
   renderSpeakers();
+  renderVoiceMode();
   renderStatus();
   renderOutput();
   updateButtons();

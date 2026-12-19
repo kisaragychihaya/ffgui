@@ -565,7 +565,9 @@
       "filterIsoImage": "디스크 이미지",
       "filterKeydb": "KEYDB 키 파일",
       "pickVideo": "동영상 파일 선택",
-      "filterVideo": "동영상 파일"
+      "filterVideo": "동영상 파일",
+      "pickRefAudio": "참조 오디오 선택",
+      "filterAudio": "오디오/동영상 파일"
     },
     "closeConfirm": {
       "title": "종료 확인",
@@ -737,7 +739,15 @@
       "errDownloadSave": "{{file}} 저장 실패: {{reason}}",
       "errDownloadAria2": "aria2c 다운로드 실패({{detail}}). 내려받은 부분은 유지되며 다음에 이어받습니다",
       "errNoUserData": "앱 데이터 폴더를 찾을 수 없어 더빙을 실행할 수 없습니다",
-      "trackTitle": "자막 더빙"
+      "trackTitle": "자막 더빙",
+      "errVoiceMode": "지원하지 않는 음색 모드입니다: {{mode}}",
+      "errModelMode": "지원하지 않는 모델 모드입니다: {{mode}}",
+      "errRefAudioRequired": "음성 복제 모드에서는 참조 오디오를 선택해야 합니다",
+      "errRefAudioMissing": "참조 오디오 파일을 찾을 수 없습니다: {{path}}",
+      "errRefAudioConvert": "참조 오디오 변환 실패: {{reason}}",
+      "errRefAudioInvalid": "참조 오디오가 올바르지 않거나 너무 짧습니다(최소 80ms 이상의 음성 필요)",
+      "errVoiceClone": "복제 음성 등록 실패: {{reason}}",
+      "errNoBaseModel": "음성 복제에 필요한 Base 모델이 아직 다운로드되지 않았습니다. 더빙 페이지에서 먼저 다운로드하세요"
     }
   },
   "cd": {
@@ -973,7 +983,9 @@
       "errSpeaker": "화자가 올바르지 않습니다",
       "errMix": "믹스 옵션이 올바르지 않습니다",
       "errMixVolume": "더빙 볼륨은 {{min}} ~ {{max}} dB 사이여야 합니다",
-      "errNoCues": "자막 파일에 사용할 수 있는 대사가 없습니다"
+      "errNoCues": "자막 파일에 사용할 수 있는 대사가 없습니다",
+      "errVoiceMode": "음색 모드가 올바르지 않습니다",
+      "errRefAudio": "먼저 참조 오디오 파일을 선택하세요"
     },
     "lang": {
       "auto": "자동 감지",
@@ -987,7 +999,20 @@
       "korean": "한국어",
       "french": "프랑스어",
       "russian": "러시아어"
-    }
+    },
+    "warnNoBaseModel": "음성 복제에 필요한 Base 모델이 아직 다운로드되지 않았습니다. 변형과 다운로드 소스를 고른 뒤 「모델 다운로드」를 누르세요(같은 변형의 토크나이저를 재사용합니다).",
+    "lblVoiceMode": "음색 모드",
+    "voiceModePreset": "내장 화자",
+    "voiceModeClone": "음성 복제(참조 오디오)",
+    "lblRefAudio": "참조 오디오",
+    "btnPickRefAudio": "오디오 선택",
+    "btnClearRefAudio": "지우기",
+    "phNoRefAudio": "선택한 참조 오디오 없음",
+    "lblRefText": "참조 대사(선택)",
+    "phRefText": "참조 오디오와 일치하는 대사를 입력하면 유사도가 높아집니다",
+    "hintClone": "3~30초 분량의 또렷한 음성을 선택하세요(주요 오디오/동영상 형식 지원, 30초 초과는 자동 절단). 음성 복제는 Base 모델을 사용하며 위에서 다운로드할 수 있습니다(같은 변형의 토크나이저 재사용).",
+    "hintNoBaseModel": "시작하려면 먼저 음성 복제용 Base 모델을 다운로드하세요.",
+    "phaseClone": "복제 음성 준비"
   },
   "imgconv": {
     "title": "이미지 변환 - FFGui",

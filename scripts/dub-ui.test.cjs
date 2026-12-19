@@ -123,3 +123,66 @@ test('引擎状态：重复 loadStatus 时旧快照不得覆盖新的下载状�
   assert.equal(ctx.state.downloading, null, '旧快照不得复活已结束的下载进度');
   assert.equal(ctx.state.statusLoaded, true);
 });
+
+test('声音克隆纯逻辑：modelModeOf / modelReadyForMode / validateDubJob / buildDubJob', () => {
+  const ctx = {
+    t: translator(),
+    window: { i18n: { t: translator() } },
+  };
+  const startMarker = '// ---------- 纯逻辑开始';
+  const endMarker = '// ---------- 纯逻辑结束';
+  const start = src.indexOf(startMarker);
+  const end = src.indexOf(endMarker);
+  assert.ok(start >= 0 && end > start, '应能截取 dub.js 纯逻辑段');
+  const snippet = src.slice(start, end)
+    + '\nmodule.exports = { modelModeOf, modelReadyForMode, validateDubJob, buildDubJob };';
+  const vm = require('node:vm');
+  ctx.module = { exports: {} };
+  vm.createContext(ctx);
+  vm.runInContext(snippet, ctx);
+  const { modelModeOf, modelReadyForMode, validateDubJob, buildDubJob } = ctx.module.exports;
+
+  assert.equal(modelModeOf('preset'), 'customvoice');
+  assert.equal(modelModeOf('clone'), 'base');
+
+  const dualStatus = {
+    state: 'ok',
+    models: {
+      customvoice: { present: true, variant: 'Q8_0' },
+      base: { present: false },
+    },
+  };
+  assert.equal(modelReadyForMode(dualStatus, 'preset'), true);
+  assert.equal(modelReadyForMode(dualStatus, 'clone'), false);
+  assert.equal(modelReadyForMode({ state: 'missing-engine', models: dualStatus.models }, 'preset'), false);
+  // 兼容旧状态快照（无 customvoice/base 子对象）
+  assert.equal(modelReadyForMode({ state: 'ok', models: {} }, 'preset'), true);
+  assert.equal(modelReadyForMode({ state: 'ok', models: {} }, 'clone'), false);
+
+  const cloneJob = buildDubJob({
+    id: 'c1',
+    video: 'a.mp4',
+    subtitle: 'a.srt',
+    language: 'chinese',
+    speaker: 'Vivian',
+    voiceMode: 'clone',
+    refAudio: '  ref.wav  ',
+    refText: '  你好  ',
+    backend: 'auto',
+    container: 'same',
+    variant: 'Q8_0',
+    mix: false,
+    mixVolumeDb: 0,
+  });
+  assert.equal(cloneJob.voiceMode, 'clone');
+  assert.equal(cloneJob.refAudio, 'ref.wav');
+  assert.equal(cloneJob.refText, '你好');
+  assert.deepEqual([...validateDubJob({ ...cloneJob, speaker: 'NOT_A_SPEAKER' })], []);
+  assert.ok(validateDubJob({ ...cloneJob, refAudio: '' }).length > 0);
+
+  const presetJob = buildDubJob({ ...cloneJob, voiceMode: 'preset' });
+  assert.equal(presetJob.refAudio, '');
+  assert.equal(presetJob.refText, '');
+  assert.deepEqual([...validateDubJob(presetJob)], []);
+  assert.ok(validateDubJob({ ...presetJob, speaker: 'NOT_A_SPEAKER' }).length > 0);
+});

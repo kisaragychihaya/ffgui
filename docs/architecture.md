@@ -75,17 +75,17 @@ main/cdrip.js      CD 抓轨（音乐 CD → FLAC 无损）。注册 ffgui:cd-li
 main/dub.js         字幕配音（dub）：spawn 本地 TTS 引擎 tts-server（bin/tts/，打包后在
                     resources/tts/；环境变量 FFGUI_TTS_SERVER 可覆盖引擎路径供开发调试），
                     起 127.0.0.1 上的 OpenAI 兼容 HTTP 服务并按字幕条目逐条合成语音，再由
-                    ffmpeg 按字幕原始时间轴拼装音频、与源视频混流输出。模型固定用 talker
-                    1.7b **customvoice**（qwen-talker-1.7b-customvoice-<variant>.gguf，配
-                    共用的 qwen-tokenizer-12hz-<variant>.gguf）：base 模式没有说话人表、逐条
-                    字幕的音色都是随机采样，同一份字幕两次配音像两个人；customvoice 的 GGUF
-                    带 qwen3-tts.codec.speaker_names 固定说话人，静态兜底白名单见 DEFAULT_SPEAKERS
-                    （Serena/Vivian/Uncle Fu/Ryan/Aiden/Ono Anna/Sohee/Eric/Dylan 九项，与 GGUF
-                    转换版实测一致，默认 Vivian；勿照抄 Qwen 官方模型卡的名字，两套不对应、
-                    传错名会被引擎当 unknown speaker 拒绝）。引擎就绪后一律以
-                    /v1/audio/voices 实测为准：startEngine 与 status() 都会拉取并缓存，由
-                    status().speakers 下发给页面「说话人」下拉（原样返回引擎名字），下拉值
-                    与显示名同为英文原文，引擎未就绪或模型未下载时用静态兜底并禁用选择。
+                    ffmpeg 按字幕原始时间轴拼装音频、与源视频混流输出。支持两种音色模式：
+                    「内置说话人」（preset）使用 talker 1.7b **customvoice**
+                    （qwen-talker-1.7b-customvoice-<variant>.gguf，固定说话人列表见
+                    DEFAULT_SPEAKERS，引擎就绪后以 /v1/audio/voices 实测为准）；「声音克隆」
+                    （clone）使用 talker 1.7b **base**（qwen-talker-1.7b-base-<variant>.gguf，
+                    共用 qwen-tokenizer-12hz-<variant>.gguf），主进程用 ffmpeg 将参考音频
+                    （音视频均可，取首条音轨、截断 30 秒）转为 24kHz 单声道 pcm_s16le WAV 后
+                    调 POST /v1/audio/voices 注册为 ffgui_clone（可选 ref_text 启用 ICL 克隆），
+                    合成时传入 voice = ffgui_clone，任务结束后 DELETE 释放。下载支持按
+                    modelMode 下载并自动跳过已存在的同变体 tokenizer；引擎在后端/模型模式/
+                    变体变化时自动重启。
                     请求体按条带 voice（该说话人）与 seed = 0：0 是确定性的固定种子，引擎里
                     -1 才是「不指定」取硬件随机，固定种子让同一字幕每次合成结果一致。speaker
                     由 normalizeSpeaker 归一（大小写不敏感、只认字符串；静态白名单在前保持
@@ -165,7 +165,10 @@ preload/preload.js  contextBridge 暴露 window.ffgui：platform、versions、ge
                     discPickSource、discPickKeydb、discListDrives、discProbe、
                     discStart、discCancel、onDiscEvent、cdListDrives、cdProbe、cdLookup、
                     cdReleaseTracks、cdStart、cdCancel、onCdEvent、updaterCheck、
-                    updaterState、updaterApply、updaterCancel、onUpdaterEvent。除主题、语言、光盘 /
+                    updaterState、updaterApply、updaterCancel、onUpdaterEvent、
+                    dubStatus、dubLanguages、dubDownloadModel、dubCancelDownload、
+                    dubPickVideo、dubPickRefAudio、dubParseSubtitle、dubStart、dubCancel、
+                    onDubEvent。除主题、语言、光盘 /
                     CD 抓轨与自动更新外与主进程 IPC 同名；新增 IPC 只在此暴露最小 API
 html/*.html         index（首页导航卡片 + 顶部自动更新横幅 + 清除硬件信息缓存按钮）、convert、
                     merge、clip、crop、record、disc（统一光盘页，手动选「视频光盘 /
@@ -233,8 +236,10 @@ html/js/disc.type.js 光盘页类型切换控制器（disc.type* 文案）：两
                      防两侧并发读写同一光驱）；跨 IIFE 通信只经 window.__ffguiDiscPage /
                      window.__ffguiCdPage 两个最小钩子（isRunning / refreshDrives）；光驱枚举
                      改为选类型时惰性触发（两侧 IIFE 不再加载即枚举）
-html/js/dub.js      字幕配音页：载入字幕 → 选发音语言 / 说话人 → 逐条合成/试听 → 生成配音音轨
-                    并与视频混流；「混音输出」复选框决定混流结构（不勾选追加一条配音轨，
+html/js/dub.js      字幕配音页：载入字幕 → 选发音语言 / 音色模式（内置说话人或声音克隆）→
+                    克隆模式支持选择/拖放参考音频与可选参考台词，按当前模式探测并下载对应模型
+                    （Base / CustomVoice 共用同变体 tokenizer）→ 逐条合成 → 生成配音音轨并与
+                    视频混流；「混音输出」复选框决定混流结构（不勾选追加一条配音轨，
                     勾选则与源音轨 amix 成唯一一条音轨，配音音量 -30~+12 dB 的数字输入仅在
                     勾选后可用，输入值在失焦时按边界钳制写回）；说话人列表取
                     status().speakers（缺省用本文件兜底常量），文案走 locales 的 dub 命名空间，

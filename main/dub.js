@@ -55,6 +55,16 @@ const SPEECH_TIMEOUT_MS = 300000;
 
 const MODEL_VARIANTS = ['Q4_K_M', 'Q8_0'];
 const DEFAULT_VARIANT_ORDER = ['Q8_0', 'Q4_K_M'];
+const MODEL_MODES = ['customvoice', 'base'];
+const MODEL_MODE_SET = new Set(MODEL_MODES);
+const VOICE_MODES = new Set(['preset', 'clone']);
+const CLONE_VOICE_NAME = 'ffgui_clone';
+const VOICE_REGISTER_TIMEOUT_MS = 120000;
+const MAX_REF_AUDIO_SEC = 30;
+// 1920 采样 * 2 字节 = 80ms @ 24kHz s16 mono，对齐引擎 TOKENIZER_HOP_LENGTH
+const MIN_REF_WAV_BYTES = 3840;
+const MAX_REF_WAV_BYTES = 16 * 1024 * 1024;
+const MAX_REF_TEXT_CHARS = 500;
 // 三个下载源：官方 HF / hf-mirror / ModelScope。前两个是同一份仓库，ModelScope
 // 是第三方搬运的镜像仓库（路径带 models/ 前缀、分支 master，且缺 Q4_K_M 的文件）
 const MODEL_BASE_HOSTS = {
@@ -71,12 +81,16 @@ const USER_AGENT = 'FFGui/1.0 (https://github.com/kisaragychihaya/ffgui)';
 const ARIA2_PROBE_TIMEOUT_MS = 5000;
 const ARIA2_KILL_GRACE_MS = 3000;
 
-// 模型文件名：v1 固定 talker 1.7b customvoice 模式 + 与 variant 匹配的 tokenizer。
-// 用 customvoice 而不用 base：base 模型没有 speaker_names，每条字幕的音色都是随机
-// 采样出来的，同一份字幕两次配音听起来像两个人；customvoice 带十个固定说话人
-// （DEFAULT_SPEAKERS），音色由请求体的 voice 决定。tokenizer 两个模式共用同一份。
-function talkerFileName(variant) {
-  return `qwen-talker-1.7b-customvoice-${variant}.gguf`;
+// 模型模式归一：仅认 'customvoice' / 'base'，其余一律回 'customvoice'
+function normalizeModelMode(mode) {
+  return MODEL_MODE_SET.has(mode) ? mode : 'customvoice';
+}
+
+// 模型文件名：talker 1.7b 支持 customvoice（内置固定说话人）和 base（声音克隆）
+// 两种模式，tokenizer 两个模式共用同一份。默认 customvoice 以保持向后兼容。
+function talkerFileName(variant, modelMode = 'customvoice') {
+  const mode = normalizeModelMode(modelMode);
+  return `qwen-talker-1.7b-${mode}-${variant}.gguf`;
 }
 
 function tokenizerFileName(variant) {
@@ -589,6 +603,31 @@ function secondsArg(value) {
   return String(Number(num.toFixed(3)));
 }
 
+// 参考音频预处理：从音频或视频中提取第一条音轨，截断到 maxDurationSec，
+// 转为 24kHz 单声道 pcm_s16le WAV（供 POST /v1/audio/voices 注册克隆音色）。
+function buildRefAudioArgs({ input, outPath, maxDurationSec = MAX_REF_AUDIO_SEC } = {}) {
+  if (typeof input !== 'string' || !input) {
+    throw dubError('FFGUI_DUB_INVALID_JOB', t('main.dub.errRequired', { field: 'refAudio' }));
+  }
+  if (typeof outPath !== 'string' || !outPath) {
+    throw dubError('FFGUI_DUB_INVALID_JOB', t('main.dub.errOutput'));
+  }
+  return [
+    '-hide_banner',
+    '-i', input,
+    '-vn',
+    '-map', '0:a:0',
+    '-t', secondsArg(maxDurationSec),
+    '-c:a', 'pcm_s16le',
+    '-ar', '24000',
+    '-ac', '1',
+    '-n',
+    '-nostats',
+    '-progress', 'pipe:1',
+    outPath,
+  ];
+}
+
 // 组装音轨：每条字幕 WAV 按 startMs 延迟后叠加成一条与视频等长的 48kHz 单声道
 // pcm_s16le WAV。超过 100 条时按 100 条一组 amix，组间用 apad 补齐到「下一组
 // 起点」再 concat（各组的音频都从 0 秒开始铺，故必须按时间切片后再拼）。
@@ -871,7 +910,26 @@ function validateDubJob(job) {
     backend: 'auto',
     container: 'same',
     variant: '',
+    voiceMode: 'preset',
+    refAudio: '',
+    refText: '',
   };
+  if (job.voiceMode !== undefined && job.voiceMode !== null && job.voiceMode !== '') {
+    const mode = String(job.voiceMode).toLowerCase();
+    if (!VOICE_MODES.has(mode)) {
+      throw invalid('voiceMode', t('main.dub.errVoiceMode', { mode: String(job.voiceMode) }));
+    }
+    normalized.voiceMode = mode;
+  }
+  if (normalized.voiceMode === 'clone') {
+    if (typeof job.refAudio !== 'string' || job.refAudio.trim() === '') {
+      throw invalid('refAudio', t('main.dub.errRefAudioRequired'));
+    }
+    normalized.refAudio = job.refAudio.trim();
+    normalized.refText = typeof job.refText === 'string'
+      ? job.refText.trim().slice(0, MAX_REF_TEXT_CHARS)
+      : '';
+  }
   // 说话人只影响音色，白名单外的值直接回默认（不报错），见 normalizeSpeaker
   normalized.speaker = normalizeSpeaker(job.speaker);
   // 混音开关只认布尔 true：字符串 "true"、1、null 之类一律按 false 处理，默认保持
@@ -943,6 +1001,8 @@ function createDubService(options = {}) {
     child: null,
     port: 0,
     backend: 'auto',
+    modelMode: 'customvoice',
+    variant: null,
     ready: false,
     exited: false,
     version: null,
@@ -970,9 +1030,9 @@ function createDubService(options = {}) {
     return getTtsServerPath({ env, platform, app });
   }
 
-  function modelPaths(variant) {
+  function modelPaths(variant, modelMode = 'customvoice') {
     return {
-      talker: path.join(modelsDir, talkerFileName(variant)),
+      talker: path.join(modelsDir, talkerFileName(variant, modelMode)),
       tokenizer: path.join(modelsDir, tokenizerFileName(variant)),
     };
   }
@@ -987,15 +1047,29 @@ function createDubService(options = {}) {
   }
 
   // 已下载的模型变体：优先 job 指定的，其次按 Q8_0 → Q4_K_M 探测
-  function resolveVariant(requested) {
+  function resolveVariant(requested, modelMode = 'customvoice') {
+    const mode = normalizeModelMode(modelMode);
     const order = requested ? [requested] : DEFAULT_VARIANT_ORDER;
     for (const variant of order) {
-      const paths = modelPaths(variant);
+      const paths = modelPaths(variant, mode);
       if (fileInfo(paths.talker).present && fileInfo(paths.tokenizer).present) {
-        return { variant, ...paths };
+        return { variant, modelMode: mode, ...paths };
       }
     }
     return null;
+  }
+
+  function inspectModelMode(modelMode) {
+    const mode = normalizeModelMode(modelMode);
+    const found = resolveVariant(null, mode);
+    const fallbackPaths = modelPaths(DEFAULT_VARIANT_ORDER[0], mode);
+    const paths = found ? { talker: found.talker, tokenizer: found.tokenizer } : fallbackPaths;
+    return {
+      present: Boolean(found),
+      variant: found ? found.variant : undefined,
+      talker: fileInfo(paths.talker),
+      tokenizer: fileInfo(paths.tokenizer),
+    };
   }
 
   // ---------- 引擎进程 ----------
@@ -1017,9 +1091,10 @@ function createDubService(options = {}) {
     return new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  function httpRequest({ port, pathName, method = 'GET', body, signal, timeoutMs = 5000 }) {
+  function httpRequest({ port, pathName, method = 'GET', body, accept, signal, timeoutMs = 5000 }) {
     return new Promise((resolve, reject) => {
       const payload = body === undefined ? null : Buffer.from(body, 'utf8');
+      const acceptHeader = accept || (payload ? 'audio/wav' : 'application/json');
       const req = httpImpl.request({
         host: ENGINE_HOST,
         port,
@@ -1031,9 +1106,9 @@ function createDubService(options = {}) {
           ? {
             'Content-Type': 'application/json',
             'Content-Length': payload.length,
-            Accept: 'audio/wav',
+            Accept: acceptHeader,
           }
-          : { Accept: 'application/json' },
+          : { Accept: acceptHeader },
       }, (res) => {
         const chunks = [];
         res.on('data', (chunk) => chunks.push(chunk));
@@ -1061,6 +1136,7 @@ function createDubService(options = {}) {
     engine.child = null;
     engine.ready = false;
     engine.port = 0;
+    engine.variant = null;
     engine.version = null;
     if (!child) return;
     try {
@@ -1086,22 +1162,31 @@ function createDubService(options = {}) {
     return false;
   }
 
-  async function ensureEngine(backend, shouldStop) {
+  function assertEngineAndModel(modelMode = 'customvoice') {
+    const mode = normalizeModelMode(modelMode);
     const binPath = resolveEnginePath();
     if (!enginePresent(binPath)) {
       throw dubError('FFGUI_DUB_NO_ENGINE', t('main.dub.errNoEngine'), { path: binPath || '' });
     }
+    const variantInfo = resolveVariant(activeJob ? activeJob.job.variant : null, mode);
+    if (!variantInfo) {
+      throw dubError('FFGUI_DUB_NO_MODEL',
+        mode === 'base' ? t('main.dub.errNoBaseModel') : t('main.dub.errNoModel'),
+        { dir: modelsDir, modelMode: mode });
+    }
+    return { binPath, variantInfo, mode };
+  }
+
+  async function ensureEngine(backend, shouldStop, modelMode = 'customvoice') {
+    const { binPath, variantInfo, mode } = assertEngineAndModel(modelMode);
     if (engine.child && engine.ready && !engine.exited) {
-      if (engine.backend === backend) return engine;
-      // 后端变了必须重启（GGML_BACKEND 只在启动时读）
+      if (engine.backend === backend && engine.modelMode === mode && engine.variant === variantInfo.variant) {
+        return engine;
+      }
+      // 后端、模型模式或变体变化时必须重启
       stopEngine();
     } else if (engine.child) {
       stopEngine();
-    }
-    // 优先用任务指定的变体；未指定时按 Q8_0 → Q4_K_M 探测已下载的
-    const variantInfo = resolveVariant(activeJob ? activeJob.job.variant : null);
-    if (!variantInfo) {
-      throw dubError('FFGUI_DUB_NO_MODEL', t('main.dub.errNoModel'), { dir: modelsDir });
     }
     const port = await findFreePort();
     // 端口分配期间被取消：不再拉起引擎，由调用方按取消收尾
@@ -1117,6 +1202,8 @@ function createDubService(options = {}) {
     engine.binPath = binPath;
     engine.port = port;
     engine.backend = backend;
+    engine.modelMode = mode;
+    engine.variant = variantInfo.variant;
     engine.ready = false;
     engine.exited = false;
     engine.version = null;
@@ -1182,12 +1269,104 @@ function createDubService(options = {}) {
     } catch {
       // 版本只是展示信息，取不到不影响合成
     }
-    // 顺手拉一次真实说话人表：本会话首个任务提交时（任务归一在引擎启动前
-    // 发生）也已有动态名单可用；拉取失败不阻塞，status() 与归一仍回退静态白名单
-    const liveSpeakers = await fetchEngineSpeakers();
-    if (liveSpeakers) engineSpeakers = liveSpeakers;
-    console.log(`[ffgui] tts-server 就绪：port=${port} backend=${backend}`);
+    // 仅 customvoice 模型自带说话人表；base 模型无内置说话人，不要覆盖已有缓存
+    if (mode === 'customvoice') {
+      const liveSpeakers = await fetchEngineSpeakers();
+      if (liveSpeakers) engineSpeakers = liveSpeakers;
+    }
+    console.log(`[ffgui] tts-server 就绪：port=${port} backend=${backend} modelMode=${mode} variant=${variantInfo.variant}`);
     return engine;
+  }
+
+  // ---------- 声音克隆：参考音频预处理与注册 ----------
+
+  async function prepareRefVoiceWav({ refAudio, cacheDir, state, emit }) {
+    const refWav = path.join(cacheDir, 'ref_voice.wav');
+    const args = buildRefAudioArgs({ input: refAudio, outPath: refWav });
+    const converted = await runFfmpegTask({
+      args,
+      control: state.control,
+      durationSec: MAX_REF_AUDIO_SEC,
+      onProgress: (percent) => emit({
+        jobId: state.id, type: 'progress', phase: 'clone', percent: Math.min(50, Math.round(percent / 2)),
+      }),
+      onLog: (text) => emit({
+        jobId: state.id,
+        type: 'log',
+        level: 'info',
+        code: 'DUB_CLONE',
+        message: String(text).trim().slice(0, 500),
+      }),
+    });
+    if (converted.cancelled || state.cancelRequested) return { cancelled: true, wavBuf: null };
+    if (!converted.ok) {
+      throw dubError('FFGUI_DUB_REF_AUDIO', t('main.dub.errRefAudioConvert', {
+        reason: converted.error || '',
+      }));
+    }
+    let wavBuf;
+    try {
+      wavBuf = fsImpl.readFileSync(refWav);
+    } catch (err) {
+      throw dubError('FFGUI_DUB_REF_AUDIO', t('main.dub.errRefAudioConvert', {
+        reason: err && err.message ? err.message : String(err),
+      }));
+    }
+    const wav = inspectWavBuffer(wavBuf);
+    if (!wav.ok || wav.dataBytes < MIN_REF_WAV_BYTES || wavBuf.length > MAX_REF_WAV_BYTES) {
+      throw dubError('FFGUI_DUB_REF_AUDIO', t('main.dub.errRefAudioInvalid'));
+    }
+    return { cancelled: false, wavBuf };
+  }
+
+  async function registerCloneVoice({ wavBuf, refText, state }) {
+    const payload = {
+      name: CLONE_VOICE_NAME,
+      wav_b64: wavBuf.toString('base64'),
+    };
+    if (refText) payload.ref_text = refText;
+    let res;
+    try {
+      res = await httpRequest({
+        port: engine.port,
+        pathName: '/v1/audio/voices',
+        method: 'POST',
+        body: JSON.stringify(payload),
+        accept: 'application/json',
+        signal: state.abort.signal,
+        timeoutMs: VOICE_REGISTER_TIMEOUT_MS,
+      });
+    } catch (err) {
+      if (state.cancelRequested || isAbortError(err)) return { cancelled: true };
+      if (state.engineExited) {
+        throw dubError('FFGUI_DUB_ENGINE_EXIT', t('main.dub.errEngineExit'));
+      }
+      throw dubError('FFGUI_DUB_VOICE_CLONE', t('main.dub.errVoiceClone', {
+        reason: err && err.message ? err.message : String(err),
+      }));
+    }
+    if (state.cancelRequested) return { cancelled: true };
+    if (res.status !== 200) {
+      throw dubError('FFGUI_DUB_VOICE_CLONE', t('main.dub.errVoiceClone', {
+        reason: speechErrorMessage(res),
+      }), { status: res.status });
+    }
+    return { cancelled: false };
+  }
+
+  async function unregisterCloneVoice() {
+    if (!(engine.ready && engine.port && engine.modelMode === 'base')) return;
+    try {
+      await httpRequest({
+        port: engine.port,
+        pathName: `/v1/audio/voices/${CLONE_VOICE_NAME}`,
+        method: 'DELETE',
+        accept: 'application/json',
+        timeoutMs: 2000,
+      });
+    } catch {
+      // 引擎已退出或释放失败，不影响任务收尾
+    }
   }
 
   // ---------- 合成 ----------
@@ -1200,13 +1379,16 @@ function createDubService(options = {}) {
       const cue = cues[i];
       const index = i + 1;
       emit({ jobId: state.id, type: 'cue-start', index, total });
-      // voice 取任务的说话人（customvoice 模型的固定音色），seed 固定 0：
-      // 同一字幕 + 同一说话人每次合成都得到相同结果，便于复现问题；引擎里 seed
+      // voice 取克隆音色名或内置说话人（customvoice 模型的固定音色），seed 固定 0：
+      // 同一字幕 + 同一音色每次合成都得到相同结果，便于复现问题；引擎里 seed
       // 传 -1 才是「不指定」，会取硬件随机数，两次配音的音色与停顿都不一样。
+      const voice = state.job.voiceMode === 'clone'
+        ? CLONE_VOICE_NAME
+        : normalizeSpeaker(state.job.speaker);
       const body = JSON.stringify({
         input: cue.text,
         language: state.job.language,
-        voice: normalizeSpeaker(state.job.speaker),
+        voice,
         seed: 0,
         response_format: 'wav',
       });
@@ -1494,10 +1676,10 @@ function createDubService(options = {}) {
     }
   }
 
-  // status().speakers 的数据源：引擎在跑时以实测为准（同时缓存进 engineSpeakers，
-  // 供任务归一放行动态名单）；引擎未启动或拉取失败回退上次缓存，再退静态白名单
+  // status().speakers 的数据源：引擎在跑且为 customvoice 时以实测为准（同时缓存进
+  // engineSpeakers，供任务归一放行动态名单）；base 模式没有内置说话人，沿用缓存/兜底
   async function currentSpeakers() {
-    if (engine.ready && engine.child && !engine.exited) {
+    if (engine.ready && engine.child && !engine.exited && engine.modelMode === 'customvoice') {
       const live = await fetchEngineSpeakers();
       if (live) {
         engineSpeakers = live;
@@ -1514,16 +1696,10 @@ function createDubService(options = {}) {
   async function status() {
     const enginePath = resolveEnginePath();
     const present = enginePresent(enginePath);
-    let variant = null;
-    for (const candidate of DEFAULT_VARIANT_ORDER) {
-      const paths = modelPaths(candidate);
-      if (fileInfo(paths.talker).present && fileInfo(paths.tokenizer).present) {
-        variant = candidate;
-        break;
-      }
-    }
-    const current = modelPaths(variant || DEFAULT_VARIANT_ORDER[0]);
-    const state = !present ? 'missing-engine' : (variant ? 'ok' : 'no-model');
+    const customvoice = inspectModelMode('customvoice');
+    const base = inspectModelMode('base');
+    const primary = customvoice.present ? customvoice : (base.present ? base : customvoice);
+    const state = !present ? 'missing-engine' : ((customvoice.present || base.present) ? 'ok' : 'no-model');
     return {
       state,
       engine: {
@@ -1531,16 +1707,21 @@ function createDubService(options = {}) {
         running: Boolean(engine.ready && engine.child && !engine.exited),
         version: engine.version || undefined,
         backend: engine.backend,
+        modelMode: engine.modelMode,
         path: enginePath || '',
       },
       models: {
-        variant: variant || undefined,
-        talker: fileInfo(current.talker),
-        tokenizer: fileInfo(current.tokenizer),
+        variant: primary.variant,
+        talker: primary.talker,
+        tokenizer: primary.tokenizer,
+        customvoice,
+        base,
       },
       downloading: downloadState
         ? {
           file: downloadState.file,
+          variant: downloadState.variant,
+          modelMode: downloadState.modelMode,
           receivedBytes: downloadState.receivedBytes,
           totalBytes: downloadState.totalBytes,
         }
@@ -1905,20 +2086,33 @@ function createDubService(options = {}) {
     });
   }
 
-  // 下载一组模型（talker + tokenizer）：先写 .partial，完成后改名
-  async function download(sender, variant, mirror) {
+  // 下载一组模型（talker + tokenizer）：先写 .partial，完成后改名；已存在且非空的文件自动跳过
+  async function download(sender, variant, mirror, modelMode = 'customvoice') {
     if (downloadState) throw dubError('FFGUI_DUB_BUSY', t('main.dub.errBusyDownload'));
     if (activeJob) throw dubError('FFGUI_DUB_BUSY', t('main.dub.errBusy'));
     const variantName = String(variant || 'Q8_0').toUpperCase();
     if (!MODEL_VARIANTS.includes(variantName)) {
       throw invalid('variant', t('main.dub.errVariant', { variant: String(variant) }));
     }
+    let mode = 'customvoice';
+    if (modelMode !== undefined && modelMode !== null && modelMode !== '') {
+      const candidate = String(modelMode).toLowerCase();
+      if (!MODEL_MODE_SET.has(candidate)) {
+        throw invalid('modelMode', t('main.dub.errModelMode', { mode: String(modelMode) }));
+      }
+      mode = candidate;
+    }
     const mirrorMode = normalizeMirrorMode(mirror);
-    const files = [talkerFileName(variantName), tokenizerFileName(variantName)];
+    const files = [talkerFileName(variantName, mode), tokenizerFileName(variantName)];
+    const pendingFiles = files.filter((file) => {
+      const info = fileInfo(path.join(modelsDir, file));
+      return !(info.present && info.bytes > 0);
+    });
     const abort = new AbortController();
     downloadState = {
       variant: variantName,
-      file: files[0],
+      modelMode: mode,
+      file: pendingFiles[0] || files[0],
       partial: '',
       receivedBytes: 0,
       totalBytes: 0,
@@ -1930,8 +2124,8 @@ function createDubService(options = {}) {
     let aria2 = null;
     try {
       fsImpl.mkdirSync(modelsDir, { recursive: true });
-      aria2 = await resolveAria2();
-      for (const file of files) {
+      if (pendingFiles.length > 0) aria2 = await resolveAria2();
+      for (const file of pendingFiles) {
         if (downloadState.cancelRequested) break;
         const target = path.join(modelsDir, file);
         const partial = target + PARTIAL_SUFFIX;
@@ -1940,7 +2134,7 @@ function createDubService(options = {}) {
         downloadState.partial = partial;
         downloadState.receivedBytes = 0;
         downloadState.totalBytes = 0;
-        emitTo(sender, { type: 'download-start', file, variant: variantName, mirror: mirrorMode, url });
+        emitTo(sender, { type: 'download-start', file, variant: variantName, modelMode: mode, mirror: mirrorMode, url });
         let lastEmit = 0;
         let lastPercent = -1;
         const onChunk = (receivedBytes, totalBytes) => {
@@ -1985,7 +2179,7 @@ function createDubService(options = {}) {
       if (downloadState.cancelRequested) {
         return { cancelled: true, files: [] };
       }
-      return { cancelled: false, files, variant: variantName };
+      return { cancelled: false, files, variant: variantName, modelMode: mode };
     } catch (err) {
       const file = downloadState ? downloadState.file : files[0];
       // https 回退路径：中断/失败都删掉 .partial，避免留下半截模型被误认为已下载。
@@ -2115,6 +2309,7 @@ function createDubService(options = {}) {
     let cues = null;
     let outPath = null;
     let completed = false;
+    let voiceRegistered = false;
 
     // 预检期取消：不启动引擎、不合成，返回/事件契约与运行期取消一致
     const cancelledResult = () => {
@@ -2142,6 +2337,10 @@ function createDubService(options = {}) {
       if (cues.length === 0) {
         throw dubError('FFGUI_DUB_NO_CUES', t('main.dub.errNoCues'));
       }
+      if (normalized.voiceMode === 'clone' && !fileInfo(normalized.refAudio).present) {
+        throw dubError('FFGUI_DUB_REF_AUDIO', t('main.dub.errRefAudioMissing', { path: normalized.refAudio }),
+          { path: normalized.refAudio });
+      }
       if (!userDataDir) {
         throw dubError('FFGUI_DUB_FAILED', t('main.dub.errNoUserData'));
       }
@@ -2150,6 +2349,7 @@ function createDubService(options = {}) {
       const videoPath = path.resolve(normalized.video);
       const base = path.basename(videoPath, path.extname(videoPath));
       const reserved = new Set([pathKey(videoPath), pathKey(path.resolve(normalized.subtitle))]);
+      if (normalized.voiceMode === 'clone') reserved.add(pathKey(path.resolve(normalized.refAudio)));
       outPath = uniqueOutputPath(
         path.join(path.dirname(videoPath), `${base}_dub.${ext}`), reserved, fsImpl);
       state.phase = 'run';
@@ -2157,13 +2357,41 @@ function createDubService(options = {}) {
       emit({ jobId: state.id, type: 'start', total: cues.length, output: outPath });
       fsImpl.mkdirSync(cacheDir, { recursive: true });
 
+      const modelMode = normalized.voiceMode === 'clone' ? 'base' : 'customvoice';
+      if (normalized.voiceMode === 'clone') {
+        emit({ jobId: state.id, type: 'phase', phase: 'clone' });
+        assertEngineAndModel('base');
+        const ref = await prepareRefVoiceWav({ refAudio: normalized.refAudio, cacheDir, state, emit });
+        if (ref.cancelled || state.cancelRequested) {
+          state.cancelRequested = true;
+          emit({ jobId: state.id, type: 'done', output: null, cancelled: true });
+          return { output: null, cancelled: true, cues: cues.length };
+        }
+        await ensureEngine(normalized.backend, () => state.cancelRequested, 'base');
+        if (state.cancelRequested) {
+          emit({ jobId: state.id, type: 'done', output: null, cancelled: true });
+          return { output: null, cancelled: true, cues: cues.length };
+        }
+        const registered = await registerCloneVoice({
+          wavBuf: ref.wavBuf, refText: normalized.refText, state,
+        });
+        if (registered.cancelled || state.cancelRequested) {
+          state.cancelRequested = true;
+          emit({ jobId: state.id, type: 'done', output: null, cancelled: true });
+          return { output: null, cancelled: true, cues: cues.length };
+        }
+        voiceRegistered = true;
+      }
+
       emit({ jobId: state.id, type: 'phase', phase: 'synthesize' });
       // 引擎首次加载模型可能很慢（分钟级）；取消时轮询会提前退出，
       // 由下面的 catch 走「取消」而不是报错分支
-      await ensureEngine(normalized.backend, () => state.cancelRequested);
-      if (state.cancelRequested) {
-        emit({ jobId: state.id, type: 'done', output: null, cancelled: true });
-        return { output: null, cancelled: true, cues: cues.length };
+      if (normalized.voiceMode !== 'clone') {
+        await ensureEngine(normalized.backend, () => state.cancelRequested, modelMode);
+        if (state.cancelRequested) {
+          emit({ jobId: state.id, type: 'done', output: null, cancelled: true });
+          return { output: null, cancelled: true, cues: cues.length };
+        }
       }
 
       const synth = await synthesizeCues({ state, cues, cacheDir, emit });
@@ -2320,7 +2548,14 @@ function createDubService(options = {}) {
     } finally {
       state.phase = 'done';
       state.control.child = null;
-      // 缓存目录（逐条 WAV + 组装音轨）用完即清：成功、失败、取消、预检中断都清
+      if (voiceRegistered) {
+        try {
+          await unregisterCloneVoice();
+        } catch {
+          // 忽略释放错误，确保槽位正常释放
+        }
+      }
+      // 缓存目录（参考音频 + 逐条 WAV + 组装音轨）用完即清：成功、失败、取消、预检中断都清
       if (cacheDir) {
         try {
           fsImpl.rmSync(cacheDir, { recursive: true, force: true });
@@ -2384,9 +2619,26 @@ function registerDubIpc() {
   ipcMain.handle('ffgui:dub-download', (event, payload) => {
     const variant = payload && payload.variant;
     const mirror = payload && payload.mirror;
-    return service.download(event.sender, variant, mirror);
+    const modelMode = payload && payload.modelMode;
+    return service.download(event.sender, variant, mirror, modelMode);
   });
   ipcMain.handle('ffgui:dub-cancel-download', () => service.cancelDownload());
+
+  ipcMain.handle('ffgui:dub-pick-ref-audio', async (event) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    const res = await dialog.showOpenDialog(win, {
+      title: translate('main.dialog.pickRefAudio'),
+      properties: ['openFile'],
+      filters: [
+        {
+          name: translate('main.dialog.filterAudio'),
+          extensions: ['wav', 'mp3', 'flac', 'm4a', 'aac', 'ogg', 'opus', 'wma', 'mp4', 'mkv', 'mov', 'webm'],
+        },
+        { name: translate('main.dialog.filterAllFiles'), extensions: ['*'] },
+      ],
+    });
+    return res.canceled ? null : res.filePaths[0];
+  });
 
   ipcMain.handle('ffgui:dub-pick-video', async (event) => {
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -2430,6 +2682,7 @@ module.exports = {
   parseSubtitleCues,
   buildDubAssemblyArgs,
   buildDubMuxArgs,
+  buildRefAudioArgs,
   validateDubJob,
   countStreams,
   getTtsServerPath,
@@ -2437,6 +2690,7 @@ module.exports = {
   modelDownloadUrl,
   resolveModelDownload,
   normalizeMirrorMode,
+  normalizeModelMode,
   parseAria2Readout,
   talkerFileName,
   tokenizerFileName,
@@ -2452,6 +2706,12 @@ module.exports = {
   // 常量
   LANGUAGES,
   MODEL_VARIANTS,
+  MODEL_MODES,
+  VOICE_MODES,
+  CLONE_VOICE_NAME,
+  MAX_REF_AUDIO_SEC,
+  MIN_REF_WAV_BYTES,
+  MAX_REF_TEXT_CHARS,
   DEFAULT_SPEAKERS,
   DEFAULT_SPEAKER,
   MIX_VOLUME_MIN_DB,

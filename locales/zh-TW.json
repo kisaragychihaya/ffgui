@@ -565,7 +565,9 @@
       "filterIsoImage": "光碟映像",
       "filterKeydb": "KEYDB 金鑰庫",
       "pickVideo": "選擇影片檔案",
-      "filterVideo": "影片檔案"
+      "filterVideo": "影片檔案",
+      "pickRefAudio": "選擇參考音訊",
+      "filterAudio": "影音檔案"
     },
     "closeConfirm": {
       "title": "確認關閉",
@@ -737,7 +739,15 @@
       "errDownloadSave": "儲存 {{file}} 失敗：{{reason}}",
       "errDownloadAria2": "aria2c 下載失敗（{{detail}}），已下載的部分會保留，下次可續傳",
       "errNoUserData": "無法確定應用程式資料夾，配音任務無法執行",
-      "trackTitle": "字幕配音"
+      "trackTitle": "字幕配音",
+      "errVoiceMode": "不支援的音色模式：{{mode}}",
+      "errModelMode": "不支援的模型模式：{{mode}}",
+      "errRefAudioRequired": "聲音克隆模式需要選擇參考音訊",
+      "errRefAudioMissing": "找不到參考音訊檔案：{{path}}",
+      "errRefAudioConvert": "轉換參考音訊失敗：{{reason}}",
+      "errRefAudioInvalid": "參考音訊無效或過短（至少需要 80 毫秒有效語音）",
+      "errVoiceClone": "註冊克隆音色失敗：{{reason}}",
+      "errNoBaseModel": "聲音克隆所需的 Base 模型尚未下載，請先在配音頁下載"
     }
   },
   "cd": {
@@ -973,7 +983,9 @@
       "errSpeaker": "說話人無效",
       "errMix": "混音選項無效",
       "errMixVolume": "配音音量需在 {{min}} ~ {{max}} dB 之間",
-      "errNoCues": "字幕檔案中沒有可用的台詞"
+      "errNoCues": "字幕檔案中沒有可用的台詞",
+      "errVoiceMode": "音色模式無效",
+      "errRefAudio": "請先選擇參考音訊檔案"
     },
     "lang": {
       "auto": "自動辨識",
@@ -987,7 +999,20 @@
       "korean": "韓語",
       "french": "法語",
       "russian": "俄語"
-    }
+    },
+    "warnNoBaseModel": "聲音克隆所需的 Base 模型尚未下載。請選擇變體與下載來源後點「下載模型」（複用同變體分詞器）。",
+    "lblVoiceMode": "音色模式",
+    "voiceModePreset": "內建說話人",
+    "voiceModeClone": "聲音克隆（參考音訊）",
+    "lblRefAudio": "參考音訊",
+    "btnPickRefAudio": "選擇音訊",
+    "btnClearRefAudio": "清除",
+    "phNoRefAudio": "未選擇參考音訊",
+    "lblRefText": "參考台詞（選填）",
+    "phRefText": "填寫參考音訊對應的台詞可提高相似度",
+    "hintClone": "選擇一段 3～30 秒的清晰人聲音訊（支援常見影音格式，超出 30 秒自動截取）；聲音克隆使用 Base 模型，未下載時可在上方點擊下載（複用同變體分詞器）。",
+    "hintNoBaseModel": "請先下載聲音克隆所需的 Base 模型再開始。",
+    "phaseClone": "準備克隆音色"
   },
   "imgconv": {
     "title": "圖片轉換 - FFGui",

@@ -182,3 +182,52 @@
 .dub-log-line.error {
   color: var(--danger);
 }
+
+/* 声音克隆参考音频区域 */
+.dub-clone-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  background: var(--card-bg);
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dub-clone-box.drag-over {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-hover);
+}
+
+.dub-clone-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dub-clone-row .form-label {
+  flex-shrink: 0;
+}
+
+.dub-clone-row .dub-file-value {
+  flex: 1;
+  min-width: 120px;
+}
+
+.dub-clone-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.dub-clone-text-row {
+  width: 100%;
+}
+
+.dub-clone-text-row input[type="text"] {
+  width: 100%;
+}

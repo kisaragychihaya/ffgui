@@ -565,7 +565,9 @@
       "filterIsoImage": "Disc images",
       "filterKeydb": "KEYDB file",
       "pickVideo": "Select video file",
-      "filterVideo": "Video files"
+      "filterVideo": "Video files",
+      "pickRefAudio": "Choose reference audio",
+      "filterAudio": "Audio / video files"
     },
     "closeConfirm": {
       "title": "Confirm close",
@@ -737,7 +739,15 @@
       "errDownloadSave": "Failed to save {{file}}: {{reason}}",
       "errDownloadAria2": "aria2c download failed ({{detail}}). The downloaded part is kept and will be resumed next time",
       "errNoUserData": "Cannot determine the application data folder, so dubbing cannot run",
-      "trackTitle": "Subtitle dubbing"
+      "trackTitle": "Subtitle dubbing",
+      "errVoiceMode": "Unsupported voice mode: {{mode}}",
+      "errModelMode": "Unsupported model mode: {{mode}}",
+      "errRefAudioRequired": "Voice cloning mode requires a reference audio file",
+      "errRefAudioMissing": "Reference audio file not found: {{path}}",
+      "errRefAudioConvert": "Failed to convert the reference audio: {{reason}}",
+      "errRefAudioInvalid": "Reference audio is invalid or too short (at least 80 ms of speech is required)",
+      "errVoiceClone": "Failed to register the cloned voice: {{reason}}",
+      "errNoBaseModel": "The Base model required for voice cloning has not been downloaded; download it on the dubbing page first"
     }
   },
   "cd": {
@@ -973,7 +983,9 @@
       "errSpeaker": "Invalid speaker",
       "errMix": "Invalid mix option",
       "errMixVolume": "Dub volume must be between {{min}} and {{max}} dB",
-      "errNoCues": "The subtitle file contains no usable lines"
+      "errNoCues": "The subtitle file contains no usable lines",
+      "errVoiceMode": "Invalid voice mode",
+      "errRefAudio": "Choose a reference audio file first"
     },
     "lang": {
       "auto": "Auto detect",
@@ -987,7 +999,20 @@
       "korean": "Korean",
       "french": "French",
       "russian": "Russian"
-    }
+    },
+    "warnNoBaseModel": "The Base model required for voice cloning has not been downloaded yet. Pick a variant and a download source, then click \"Download model\" (reuses the same-variant tokenizer).",
+    "lblVoiceMode": "Voice mode",
+    "voiceModePreset": "Built-in speaker",
+    "voiceModeClone": "Voice cloning (reference audio)",
+    "lblRefAudio": "Reference audio",
+    "btnPickRefAudio": "Choose audio",
+    "btnClearRefAudio": "Clear",
+    "phNoRefAudio": "No reference audio selected",
+    "lblRefText": "Reference transcript (optional)",
+    "phRefText": "Providing the matching transcript improves similarity",
+    "hintClone": "Pick a 3–30 s clip of clear speech (common audio/video formats supported; trimmed at 30 s). Voice cloning uses the Base model, which can be downloaded above (reuses the same-variant tokenizer).",
+    "hintNoBaseModel": "Download the Base model required for voice cloning before starting.",
+    "phaseClone": "Preparing cloned voice"
   },
   "imgconv": {
     "title": "Convert Images - FFGui",

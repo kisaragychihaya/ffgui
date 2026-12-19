@@ -565,7 +565,9 @@
       "filterIsoImage": "ディスクイメージ",
       "filterKeydb": "KEYDB キーファイル",
       "pickVideo": "動画ファイルを選択",
-      "filterVideo": "動画ファイル"
+      "filterVideo": "動画ファイル",
+      "pickRefAudio": "参照音声を選択",
+      "filterAudio": "音声・動画ファイル"
     },
     "closeConfirm": {
       "title": "終了の確認",
@@ -737,7 +739,15 @@
       "errDownloadSave": "{{file}} の保存に失敗しました：{{reason}}",
       "errDownloadAria2": "aria2c のダウンロードに失敗しました（{{detail}}）。ダウンロード済みの部分は保持され、次回続きから再開できます",
       "errNoUserData": "アプリのデータフォルダーを特定できないため、吹き替えを実行できません",
-      "trackTitle": "字幕吹き替え"
+      "trackTitle": "字幕吹き替え",
+      "errVoiceMode": "未対応の声質モードです：{{mode}}",
+      "errModelMode": "未対応のモデルモードです：{{mode}}",
+      "errRefAudioRequired": "ボイスクローンモードでは参照音声を選択する必要があります",
+      "errRefAudioMissing": "参照音声ファイルが見つかりません：{{path}}",
+      "errRefAudioConvert": "参照音声の変換に失敗しました：{{reason}}",
+      "errRefAudioInvalid": "参照音声が無効か短すぎます（少なくとも 80 ミリ秒の音声が必要です）",
+      "errVoiceClone": "クローン音声の登録に失敗しました：{{reason}}",
+      "errNoBaseModel": "ボイスクローンに必要な Base モデルが未ダウンロードです。吹き替えページで先にダウンロードしてください"
     }
   },
   "cd": {
@@ -973,7 +983,9 @@
       "errSpeaker": "話者が不正です",
       "errMix": "ミックス設定が不正です",
       "errMixVolume": "吹き替え音量は {{min}} ~ {{max}} dB の範囲で指定してください",
-      "errNoCues": "字幕ファイルに使用できる台詞がありません"
+      "errNoCues": "字幕ファイルに使用できる台詞がありません",
+      "errVoiceMode": "声質モードが不正です",
+      "errRefAudio": "先に参照音声ファイルを選択してください"
     },
     "lang": {
       "auto": "自動判別",
@@ -987,7 +999,20 @@
       "korean": "韓国語",
       "french": "フランス語",
       "russian": "ロシア語"
-    }
+    },
+    "warnNoBaseModel": "ボイスクローンに必要な Base モデルが未ダウンロードです。変種とダウンロード元を選び、「モデルをダウンロード」を押してください（同じ変種のトークナイザーを再利用します）。",
+    "lblVoiceMode": "声質モード",
+    "voiceModePreset": "内蔵話者",
+    "voiceModeClone": "ボイスクローン（参照音声）",
+    "lblRefAudio": "参照音声",
+    "btnPickRefAudio": "音声を選択",
+    "btnClearRefAudio": "クリア",
+    "phNoRefAudio": "参照音声が選択されていません",
+    "lblRefText": "参照テキスト（任意）",
+    "phRefText": "参照音声に対応する台詞を入力すると類似度が向上します",
+    "hintClone": "3～30 秒程度の明瞭な音声を選択してください（主要な音声・動画形式に対応、30 秒を超える部分は自動で切り詰めます）。ボイスクローンは Base モデルを使用します（同じ変種のトークナイザーを再利用）。",
+    "hintNoBaseModel": "開始する前にボイスクローン用の Base モデルをダウンロードしてください。",
+    "phaseClone": "クローン音声を準備"
   },
   "imgconv": {
     "title": "画像の変換 - FFGui",

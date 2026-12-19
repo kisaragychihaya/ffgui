@@ -94,6 +94,13 @@
           <select id="sel-language"></select>
         </label>
         <label class="form-item">
+          <span class="form-label" data-i18n="dub.lblVoiceMode">音色模式</span>
+          <select id="sel-voice-mode">
+            <option value="preset" selected data-i18n="dub.voiceModePreset">内置说话人</option>
+            <option value="clone" data-i18n="dub.voiceModeClone">声音克隆（参考音频）</option>
+          </select>
+        </label>
+        <label class="form-item" id="speaker-field">
           <span class="form-label" data-i18n="dub.lblSpeaker">说话人</span>
           <select id="sel-speaker"></select>
         </label>
@@ -122,7 +129,24 @@
           <input id="num-mix-volume" type="number" min="-30" max="12" step="1" value="0" disabled />
         </label>
       </div>
-      <p class="caps-info" data-i18n="dub.hintSpeaker">说话人决定配音音色；合成本身用固定的随机种子，同一份字幕每次结果一致。引擎就绪、模型下载完成后才能选择。</p>
+      <div id="clone-box" class="dub-clone-box hidden">
+        <div class="dub-clone-row">
+          <span class="form-label" data-i18n="dub.lblRefAudio">参考音频</span>
+          <span id="ref-audio-path" class="dub-file-value empty"></span>
+          <div class="dub-clone-actions">
+            <button id="btn-pick-ref-audio" class="btn" type="button" data-i18n="dub.btnPickRefAudio">选择音频</button>
+            <button id="btn-clear-ref-audio" class="btn hidden" type="button" data-i18n="dub.btnClearRefAudio">清除</button>
+          </div>
+        </div>
+        <label class="form-item dub-clone-text-row">
+          <span class="form-label" data-i18n="dub.lblRefText">参考台词（可选）</span>
+          <input id="txt-ref-text" type="text" maxlength="500"
+                 data-i18n-attr="placeholder:dub.phRefText"
+                 placeholder="填写参考音频对应的台词可提高相似度" />
+        </label>
+        <p id="clone-hint" class="caps-info" data-i18n="dub.hintClone">选择一段 3～30 秒的清晰人声音频（支持常见音视频格式，超出 30 秒自动截取）；声音克隆使用 Base 模型，未下载时可在上方点击下载（复用同变体分词器）。</p>
+      </div>
+      <p id="speaker-hint" class="caps-info" data-i18n="dub.hintSpeaker">说话人决定配音音色；合成本身用固定的随机种子，同一份字幕每次结果一致。引擎就绪、模型下载完成后才能选择。</p>
       <p id="options-hint" class="caps-info" data-i18n="dub.hintOptions">合成出的配音会作为新的音轨混入视频，原音轨保留，可在播放器中切换。</p>
       <p id="mix-hint" class="caps-info hidden" data-i18n="dub.hintMix">勾选后原声与配音混成唯一一条音轨：原声无法再单独关闭，音量只调配音一侧（-30 ~ +12 dB，0 表示配音与原始响度相同）。源视频本来没有音轨时仍只输出配音轨，此时音量参数不生效。</p>
     </section>

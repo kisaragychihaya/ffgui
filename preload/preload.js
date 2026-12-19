@@ -98,15 +98,17 @@ contextBridge.exposeInMainWorld('ffgui', {
   dubStatus: () => ipcRenderer.invoke('ffgui:dub-status'),
   // 引擎支持的发音语言（id + 词典键，渲染层用 t(dictKey) 显示）
   dubLanguages: () => ipcRenderer.invoke('ffgui:dub-languages'),
-  // variant: 'Q4_K_M' | 'Q8_0'；mirror: 'official' | 'hfmirror' | 'modelscope'（非法值按 official）
-  // 主进程按单个 payload 对象解构 { variant, mirror }
-  dubDownloadModel: (variant, mirror) => ipcRenderer.invoke('ffgui:dub-download', { variant, mirror }),
+  // variant: 'Q4_K_M' | 'Q8_0'；mirror: 'official' | 'hfmirror' | 'modelscope'（非法值按 official）；
+  // modelMode: 'customvoice' | 'base'（缺省 customvoice）
+  // 主进程按单个 payload 对象解构 { variant, mirror, modelMode }
+  dubDownloadModel: (variant, mirror, modelMode) => ipcRenderer.invoke('ffgui:dub-download', { variant, mirror, modelMode }),
   dubCancelDownload: () => ipcRenderer.invoke('ffgui:dub-cancel-download'),
   dubPickVideo: () => ipcRenderer.invoke('ffgui:dub-pick-video'),
+  dubPickRefAudio: () => ipcRenderer.invoke('ffgui:dub-pick-ref-audio'),
   // 解析字幕为台词（cues: index/startMs/endMs/text，durationMs）
   dubParseSubtitle: (file) => ipcRenderer.invoke('ffgui:dub-parse-subtitle', file),
-  // 整个 job 原样透传：{ id, video, subtitle, language, speaker, backend, container, variant }
-  // （主进程做白名单校验与 speaker 归一，preload 不裁剪字段）
+  // 整个 job 原样透传：{ id, video, subtitle, language, speaker, voiceMode, refAudio, refText,
+  // backend, container, variant, mix, mixVolumeDb }（主进程做白名单校验与 speaker 归一，preload 不裁剪字段）
   dubStart: (job) => ipcRenderer.invoke('ffgui:dub-start', job),
   dubCancel: (jobId) => ipcRenderer.invoke('ffgui:dub-cancel', jobId),
   onDubEvent: (callback) => {

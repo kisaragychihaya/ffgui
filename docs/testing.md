@@ -177,10 +177,14 @@ aria2c 时，应自动回退内置 https 下载）、
   macOS 与 Windows arm64 **仅 CPU**（macOS 的 Metal 由 ggml 在 APPLE 下默认开启，MoltenVK
   未做）；运行期还要求机器有可用的 Vulkan 驱动，否则 Vulkan 版起不来。ggml 默认按**动态库**
   构建，`bin/tts/` 里必须同时有 `ggml*.dll`（缺了 tts-server 直接起不来）。模型是 talker +
-  tokenizer 两个 GGUF，不随包分发，首次使用下载到 `userData/tts-models/`。talker 固定用
-  **customvoice** 变体（`qwen-talker-1.7b-customvoice-<variant>.gguf`）：base 变体没有
-  speaker_names、逐条字幕音色随机，已从代码里移除，**旧版本下过的 base 文件不会被识别**
-  （文件名不同），升级后要重新下载一次。说话人静态兜底 `DEFAULT_SPEAKERS` 九项
+  tokenizer 两个 GGUF，不随包分发，首次使用下载到 `userData/tts-models/`。talker 支持
+  **customvoice**（内置固定说话人，默认）与 **base**（声音克隆，需选择参考音频，可选填写
+  参考台词）两种模式，共用同变体 tokenizer（下载时自动跳过已存在的 tokenizer）。声音克隆经
+  `ffmpeg` 转成 24kHz 单声道 WAV（上限 30 秒，至少 80ms）后通过 `POST /v1/audio/voices` 注册为
+  `ffgui_clone`，合成完 `DELETE` 释放。`scripts/dub.test.cjs` 已覆盖 `base` 模型下载/回退、
+  参考音频参数与校验、完整克隆链路、错误处理、模式切换重启与 speakers 缓存保护；
+  `scripts/dub-ui.test.cjs` 已覆盖 `modelModeOf` / `modelReadyForMode` / `validateDubJob` /
+  `buildDubJob`。说话人静态兜底 `DEFAULT_SPEAKERS` 九项
   （Serena/Vivian/Uncle Fu/Ryan/Aiden/Ono Anna/Sohee/Eric/Dylan，与 GGUF 转换版实测的
   `qwen3-tts.codec.speaker_names` 一致；注意别照抄 Qwen 官方模型卡的名字，两套不是一回事），
   引擎就绪后一律以 `/v1/audio/voices` 实测为准（status().speakers 下发、归一放行的动态名单），

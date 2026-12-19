@@ -1,7 +1,7 @@
 {
   "name": "ffgui",
   "productName": "FFGui",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "main": "index.js",
   "scripts": {
     "test": "node --test scripts/regression.test.cjs scripts/i18n.test.cjs scripts/cdrip.test.cjs scripts/cd-ui.test.cjs scripts/record-ui.test.cjs scripts/merge-ui.test.cjs scripts/dub.test.cjs scripts/dub-ui.test.cjs scripts/imgconv.test.cjs scripts/updater.test.cjs scripts/build-delta.test.cjs scripts/taskgate.test.cjs scripts/dialog-path.test.cjs",
